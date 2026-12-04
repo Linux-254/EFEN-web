@@ -14,7 +14,15 @@ export async function getDb() {
   const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
   if (!_db && dbUrl) {
     try {
-      _db = drizzle(postgres(dbUrl, { max: 3, prepare: false }));
+      const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
+      _db = drizzle(
+        postgres(dbUrl, {
+          max: 3,
+          prepare: false,
+          connect_timeout: 10,
+          ssl: isLocal ? false : { rejectUnauthorized: false },
+        })
+      );
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;

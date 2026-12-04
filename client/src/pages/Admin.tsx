@@ -48,6 +48,13 @@ function PinGate() {
   const login = trpc.admin.login.useMutation({
     onSuccess: async (data) => {
       if (data.success) {
+        if (data.token) {
+          try {
+            sessionStorage.setItem("efen_admin_token", data.token);
+          } catch {
+            // sessionStorage unavailable
+          }
+        }
         // Invalidate and immediately refetch the status query so AdminStudio re-renders
         await utils.admin.status.invalidate();
         await utils.admin.status.refetch();
@@ -130,7 +137,16 @@ function AdminStudio() {
   const settings = trpc.admin.settings.useQuery(undefined, { enabled: Boolean(status.data?.authenticated) });
   const submissions = trpc.admin.submissions.useQuery(undefined, { enabled: Boolean(status.data?.authenticated) });
   const remove = trpc.admin.deleteProject.useMutation({ onSuccess: () => utils.admin.projects.invalidate() });
-  const logout = trpc.admin.logout.useMutation({ onSuccess: () => status.refetch() });
+  const logout = trpc.admin.logout.useMutation({
+    onSuccess: () => {
+      try {
+        sessionStorage.removeItem("efen_admin_token");
+      } catch {
+        // sessionStorage unavailable
+      }
+      status.refetch();
+    },
+  });
   const [editing, setEditing] = useState<(ProjectDraft & { id?: number }) | null>(null);
   const [section, setSection] = useState<"projects" | "content" | "inbox">("projects");
   if (status.isLoading) return <div className="admin-gate"><div className="admin-gate-card"><Loader2 className="spin" size={24} /><h1>Opening EFEN content studio…</h1><p>Checking the protected workspace session.</p></div></div>;

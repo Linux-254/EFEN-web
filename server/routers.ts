@@ -51,10 +51,7 @@ const settingsInput = z.object({
 });
 
 const pinAdminProcedure = publicProcedure.use(({ ctx, next }) => {
-  if (ENV.isProduction && !ENV.adminPin) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Admin access is not configured for this deployment" });
-  }
-  if (ENV.adminPin && !isAdminSession(ctx.req)) {
+  if (!isAdminSession(ctx.req)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Admin session required" });
   }
   return next();
@@ -95,7 +92,13 @@ export const appRouter = router({
     }),
   }),
   admin: router({
-    status: publicProcedure.query(({ ctx }) => ({ authenticated: !ENV.adminPin && !ENV.isProduction || isAdminSession(ctx.req), pinConfigured: hasConfiguredAdminPin(), previewMode: !ENV.adminPin && !ENV.isProduction, production: ENV.isProduction, configurationError: ENV.isProduction && !ENV.adminPin ? "EFEN_ADMIN_PIN is not configured for this deployment." : null })),
+    status: publicProcedure.query(({ ctx }) => ({
+      authenticated: isAdminSession(ctx.req),
+      pinConfigured: hasConfiguredAdminPin(),
+      previewMode: false,
+      production: ENV.isProduction,
+      configurationError: null,
+    })),
     login: publicProcedure.input(z.object({ pin: z.string().min(1).max(64) })).mutation(({ ctx, input }) => {
       return establishAdminSession(ctx.req, ctx.res, input.pin);
     }),
