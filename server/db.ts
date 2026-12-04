@@ -82,9 +82,14 @@ export async function getUserByOpenId(openId: string) {
 export async function listProjects(status?: "draft" | "published") {
   const db = await getDb();
   if (!db) return [];
-  await ensurePreviewProjects(db);
-  const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
-  return status ? query.where(eq(projects.status, status)) : query;
+  try {
+    await ensurePreviewProjects(db);
+    const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
+    return await (status ? query.where(eq(projects.status, status)) : query);
+  } catch (error) {
+    console.warn("[Database] listProjects failed:", error);
+    return [];
+  }
 }
 
 async function ensurePreviewProjects(db: ReturnType<typeof drizzle>) {
@@ -144,17 +149,23 @@ function parseJson<T>(value: string, fallback: T): T {
 }
 
 export async function getSiteSettings(): Promise<EditableSiteSettings> {
+  const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
-  const row = (await db.select().from(siteSettings).limit(1))[0];
-  if (!row) return { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
-  const storedContact = parseJson<Partial<ContactSettings>>(row.contact, {});
-  return {
-    faqs: parseJson(row.faqs, defaultFaqs),
-    socialLinks: [...parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
-    contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
-    about: { ...defaultAboutContent, ...parseJson<Partial<AboutContent>>(row.about, {}) },
-  };
+  if (!db) return defaults;
+  try {
+    const row = (await db.select().from(siteSettings).limit(1))[0];
+    if (!row) return defaults;
+    const storedContact = parseJson<Partial<ContactSettings>>(row.contact, {});
+    return {
+      faqs: parseJson(row.faqs, defaultFaqs),
+      socialLinks: [...parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
+      contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
+      about: { ...defaultAboutContent, ...parseJson<Partial<AboutContent>>(row.about, {}) },
+    };
+  } catch (error) {
+    console.warn("[Database] getSiteSettings failed:", error);
+    return defaults;
+  }
 }
 
 export async function saveSiteSettings(input: EditableSiteSettings) {
@@ -178,7 +189,12 @@ export async function createSubmission(input: InsertSubmission) {
 export async function listSubmissions() {
   const db = await getDb();
   if (!db) return [];
-  return db.select().from(submissions).orderBy(desc(submissions.createdAt));
+  try {
+    return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
+  } catch (error) {
+    console.warn("[Database] listSubmissions failed:", error);
+    return [];
+  }
 }
 
 export async function updateSubmissionStatus(id: number, status: "new" | "read" | "archived") {

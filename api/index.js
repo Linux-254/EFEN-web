@@ -393,9 +393,14 @@ async function getUserByOpenId(openId) {
 async function listProjects(status) {
   const db = await getDb();
   if (!db) return [];
-  await ensurePreviewProjects(db);
-  const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
-  return status ? query.where(eq(projects.status, status)) : query;
+  try {
+    await ensurePreviewProjects(db);
+    const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
+    return await (status ? query.where(eq(projects.status, status)) : query);
+  } catch (error) {
+    console.warn("[Database] listProjects failed:", error);
+    return [];
+  }
 }
 async function ensurePreviewProjects(db) {
   if (projectSeedPromise) return projectSeedPromise;
@@ -446,17 +451,23 @@ function parseJson(value, fallback) {
   }
 }
 async function getSiteSettings() {
+  const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
-  const row = (await db.select().from(siteSettings).limit(1))[0];
-  if (!row) return { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
-  const storedContact = parseJson(row.contact, {});
-  return {
-    faqs: parseJson(row.faqs, defaultFaqs),
-    socialLinks: [...parseJson(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
-    contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
-    about: { ...defaultAboutContent, ...parseJson(row.about, {}) }
-  };
+  if (!db) return defaults;
+  try {
+    const row = (await db.select().from(siteSettings).limit(1))[0];
+    if (!row) return defaults;
+    const storedContact = parseJson(row.contact, {});
+    return {
+      faqs: parseJson(row.faqs, defaultFaqs),
+      socialLinks: [...parseJson(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
+      contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
+      about: { ...defaultAboutContent, ...parseJson(row.about, {}) }
+    };
+  } catch (error) {
+    console.warn("[Database] getSiteSettings failed:", error);
+    return defaults;
+  }
 }
 async function saveSiteSettings(input) {
   const db = await getDb();
@@ -477,7 +488,12 @@ async function createSubmission(input) {
 async function listSubmissions() {
   const db = await getDb();
   if (!db) return [];
-  return db.select().from(submissions).orderBy(desc(submissions.createdAt));
+  try {
+    return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
+  } catch (error) {
+    console.warn("[Database] listSubmissions failed:", error);
+    return [];
+  }
 }
 async function updateSubmissionStatus(id, status) {
   const db = await getDb();
