@@ -173,10 +173,21 @@ async function ensurePreviewProjects(db: ReturnType<typeof drizzle>) {
 }
 
 function unwrapDbError(error: unknown): Error {
-  const err = error as { cause?: { message?: string; code?: string }; message?: string };
-  const causeMsg = err?.cause?.message;
-  const code = err?.cause?.code ? ` (${err.cause.code})` : "";
-  return new Error(causeMsg ? `${causeMsg}${code}` : (err?.message || "Database error"));
+  const err = error as {
+    cause?: {
+      message?: string;
+      code?: string;
+      errors?: Array<{ message?: string; code?: string }>;
+    };
+    message?: string;
+  };
+  const nested = err?.cause?.errors?.[0];
+  const causeMsg = err?.cause?.message || nested?.message || "";
+  const code = err?.cause?.code || nested?.code || "";
+  if (causeMsg || code) {
+    return new Error(`Database connection/query error: ${causeMsg || "connection failed"}${code ? ` (${code})` : ""}`);
+  }
+  return new Error(err?.message || "Database error");
 }
 
 export async function createProject(input: InsertProject) {

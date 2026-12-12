@@ -482,9 +482,13 @@ async function ensurePreviewProjects(db) {
 }
 function unwrapDbError(error) {
   const err = error;
-  const causeMsg = err?.cause?.message;
-  const code = err?.cause?.code ? ` (${err.cause.code})` : "";
-  return new Error(causeMsg ? `${causeMsg}${code}` : err?.message || "Database error");
+  const nested = err?.cause?.errors?.[0];
+  const causeMsg = err?.cause?.message || nested?.message || "";
+  const code = err?.cause?.code || nested?.code || "";
+  if (causeMsg || code) {
+    return new Error(`Database connection/query error: ${causeMsg || "connection failed"}${code ? ` (${code})` : ""}`);
+  }
+  return new Error(err?.message || "Database error");
 }
 async function createProject(input) {
   const db = await getDb();
