@@ -7,7 +7,74 @@ import { previewProjects } from "./content";
 import { ENV } from "./_core/env";
 
 let _db: ReturnType<typeof drizzle> | null = null;
+let schemaPromise: Promise<void> | null = null;
 let projectSeedPromise: Promise<void> | null = null;
+
+async function ensureSchema(client: ReturnType<typeof postgres>) {
+  if (schemaPromise) return schemaPromise;
+  schemaPromise = (async () => {
+    await client.unsafe(`
+      DO $$ BEGIN CREATE TYPE "user_role" AS ENUM ('user', 'admin'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "project_status" AS ENUM ('draft', 'published'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "submission_type" AS ENUM ('contact', 'opportunity'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "submission_status" AS ENUM ('new', 'read', 'archived'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "users" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "openId" varchar(64) NOT NULL UNIQUE,
+        "name" text,
+        "email" varchar(320),
+        "loginMethod" varchar(64),
+        "role" "user_role" DEFAULT 'user' NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "lastSignedIn" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "projects" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "slug" varchar(160) NOT NULL UNIQUE,
+        "title" varchar(180) NOT NULL,
+        "summary" text NOT NULL,
+        "detail" text NOT NULL,
+        "category" varchar(100) NOT NULL,
+        "status" "project_status" DEFAULT 'published' NOT NULL,
+        "imageUrl" varchar(500),
+        "imageUrls" text,
+        "imageMeta" text,
+        "publishedAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "siteSettings" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "faqs" text NOT NULL,
+        "socialLinks" text NOT NULL,
+        "contact" text NOT NULL,
+        "about" text DEFAULT '{}' NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "submissions" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "type" "submission_type" NOT NULL,
+        "pathway" varchar(40) DEFAULT 'opportunity' NOT NULL,
+        "name" varchar(180) NOT NULL,
+        "email" varchar(320) NOT NULL,
+        "phone" varchar(80),
+        "organization" varchar(180),
+        "message" text NOT NULL,
+        "status" "submission_status" DEFAULT 'new' NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+    `);
+  })().catch((error) => {
+    schemaPromise = null;
+    console.warn("[Database] Could not ensure schema:", error);
+  });
+  return schemaPromise;
+}
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
@@ -15,14 +82,14 @@ export async function getDb() {
   if (!_db && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
-      _db = drizzle(
-        postgres(dbUrl, {
-          max: 3,
-          prepare: false,
-          connect_timeout: 10,
-          ssl: isLocal ? false : { rejectUnauthorized: false },
-        })
-      );
+      const client = postgres(dbUrl, {
+        max: 3,
+        prepare: false,
+        connect_timeout: 10,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+      });
+      await ensureSchema(client);
+      _db = drizzle(client);
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;

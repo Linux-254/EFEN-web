@@ -69,8 +69,14 @@ function ProjectEditor({ project, onClose, onSaved }: { project: ProjectDraft & 
   const [draft, setDraft] = useState<ProjectDraft>(() => ({ ...project, imageMeta: project.imageUrls.map((url, index) => project.imageMeta[index] ?? { url, caption: "", alt: "" }) }));
   const [previewOpen, setPreviewOpen] = useState(false);
   const [uploadingIndex, setUploadingIndex] = useState<number | null>(null);
-  const create = trpc.admin.createProject.useMutation({ onSuccess: () => { onSaved(); onClose(); } });
-  const update = trpc.admin.updateProject.useMutation({ onSuccess: () => { onSaved(); onClose(); } });
+  const create = trpc.admin.createProject.useMutation({
+    onSuccess: () => { toast.success("Project published"); onSaved(); onClose(); },
+    onError: (err) => toast.error("Could not create project", { description: err.message }),
+  });
+  const update = trpc.admin.updateProject.useMutation({
+    onSuccess: () => { toast.success("Project updated"); onSaved(); onClose(); },
+    onError: (err) => toast.error("Could not update project", { description: err.message }),
+  });
   const upload = trpc.admin.uploadProjectImage.useMutation();
   const isEdit = Boolean(project.id);
   const set = (key: keyof ProjectDraft, value: string) => setDraft((current) => ({ ...current, [key]: value }));
@@ -112,7 +118,7 @@ function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () =>
       toast.success("Site settings saved", { description: "Professional email routing is now updated." });
       onSaved();
     },
-    onError: () => toast.error("Settings could not be saved", { description: "Check the email addresses and try again." }),
+    onError: (err) => toast.error("Settings could not be saved", { description: err.message || "Check the fields and try again." }),
   });
   useEffect(() => setDraft(data), [data]);
   const updateFaq = (index: number, key: keyof FaqItem, value: string) => setDraft((current) => ({ ...current, faqs: current.faqs.map((faq, itemIndex) => itemIndex === index ? { ...faq, [key]: value } : faq) }));
@@ -136,7 +142,10 @@ function AdminStudio() {
   const projects = trpc.admin.projects.useQuery(undefined, { enabled: Boolean(status.data?.authenticated) });
   const settings = trpc.admin.settings.useQuery(undefined, { enabled: Boolean(status.data?.authenticated) });
   const submissions = trpc.admin.submissions.useQuery(undefined, { enabled: Boolean(status.data?.authenticated) });
-  const remove = trpc.admin.deleteProject.useMutation({ onSuccess: () => utils.admin.projects.invalidate() });
+  const remove = trpc.admin.deleteProject.useMutation({
+    onSuccess: () => { toast.success("Project deleted"); utils.admin.projects.invalidate(); },
+    onError: (err) => toast.error("Could not delete project", { description: err.message }),
+  });
   const logout = trpc.admin.logout.useMutation({
     onSuccess: () => {
       try {

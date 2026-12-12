@@ -327,20 +327,86 @@ var defaultAboutContent = {
 
 // server/db.ts
 var _db = null;
+var schemaPromise = null;
 var projectSeedPromise = null;
+async function ensureSchema(client) {
+  if (schemaPromise) return schemaPromise;
+  schemaPromise = (async () => {
+    await client.unsafe(`
+      DO $$ BEGIN CREATE TYPE "user_role" AS ENUM ('user', 'admin'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "project_status" AS ENUM ('draft', 'published'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "submission_type" AS ENUM ('contact', 'opportunity'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN CREATE TYPE "submission_status" AS ENUM ('new', 'read', 'archived'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "users" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "openId" varchar(64) NOT NULL UNIQUE,
+        "name" text,
+        "email" varchar(320),
+        "loginMethod" varchar(64),
+        "role" "user_role" DEFAULT 'user' NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "lastSignedIn" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "projects" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "slug" varchar(160) NOT NULL UNIQUE,
+        "title" varchar(180) NOT NULL,
+        "summary" text NOT NULL,
+        "detail" text NOT NULL,
+        "category" varchar(100) NOT NULL,
+        "status" "project_status" DEFAULT 'published' NOT NULL,
+        "imageUrl" varchar(500),
+        "imageUrls" text,
+        "imageMeta" text,
+        "publishedAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "siteSettings" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "faqs" text NOT NULL,
+        "socialLinks" text NOT NULL,
+        "contact" text NOT NULL,
+        "about" text DEFAULT '{}' NOT NULL,
+        "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS "submissions" (
+        "id" serial PRIMARY KEY NOT NULL,
+        "type" "submission_type" NOT NULL,
+        "pathway" varchar(40) DEFAULT 'opportunity' NOT NULL,
+        "name" varchar(180) NOT NULL,
+        "email" varchar(320) NOT NULL,
+        "phone" varchar(80),
+        "organization" varchar(180),
+        "message" text NOT NULL,
+        "status" "submission_status" DEFAULT 'new' NOT NULL,
+        "createdAt" timestamp with time zone DEFAULT now() NOT NULL
+      );
+    `);
+  })().catch((error) => {
+    schemaPromise = null;
+    console.warn("[Database] Could not ensure schema:", error);
+  });
+  return schemaPromise;
+}
 async function getDb() {
   const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
   if (!_db && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
-      _db = drizzle(
-        postgres(dbUrl, {
-          max: 3,
-          prepare: false,
-          connect_timeout: 10,
-          ssl: isLocal ? false : { rejectUnauthorized: false }
-        })
-      );
+      const client = postgres(dbUrl, {
+        max: 3,
+        prepare: false,
+        connect_timeout: 10,
+        ssl: isLocal ? false : { rejectUnauthorized: false }
+      });
+      await ensureSchema(client);
+      _db = drizzle(client);
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;
@@ -733,7 +799,7 @@ var submissionInput = z2.object({
 });
 var settingsInput = z2.object({
   faqs: z2.array(z2.object({ question: z2.string().min(2).max(240), answer: z2.string().min(2).max(3e3) })).max(30),
-  socialLinks: z2.array(z2.object({ platform: z2.string().min(2).max(40), url: z2.string().url().or(z2.literal("")) })).max(12),
+  socialLinks: z2.array(z2.object({ platform: z2.string().min(1).max(40), url: z2.string().url().or(z2.literal("")) })).max(12),
   contact: z2.object({
     email: z2.string().email().or(z2.literal("")),
     professionalEmails: z2.array(z2.object({ role: z2.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: z2.string().email().or(z2.literal("")) })).max(5),

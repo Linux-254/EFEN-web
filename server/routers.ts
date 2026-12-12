@@ -37,7 +37,7 @@ const submissionInput = z.object({
 
 const settingsInput = z.object({
   faqs: z.array(z.object({ question: z.string().min(2).max(240), answer: z.string().min(2).max(3000) })).max(30),
-  socialLinks: z.array(z.object({ platform: z.string().min(2).max(40), url: z.string().url().or(z.literal("")) })).max(12),
+  socialLinks: z.array(z.object({ platform: z.string().min(1).max(40), url: z.string().url().or(z.literal("")) })).max(12),
   contact: z.object({
     email: z.string().email().or(z.literal("")),
     professionalEmails: z.array(z.object({ role: z.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: z.string().email().or(z.literal("")) })).max(5),
