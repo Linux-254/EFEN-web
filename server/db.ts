@@ -172,28 +172,47 @@ async function ensurePreviewProjects(db: ReturnType<typeof drizzle>) {
   return projectSeedPromise;
 }
 
+function unwrapDbError(error: unknown): Error {
+  const err = error as { cause?: { message?: string; code?: string }; message?: string };
+  const causeMsg = err?.cause?.message;
+  const code = err?.cause?.code ? ` (${err.cause.code})` : "";
+  return new Error(causeMsg ? `${causeMsg}${code}` : (err?.message || "Database error"));
+}
+
 export async function createProject(input: InsertProject) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  const result = await db.insert(projects).values(input).returning({ id: projects.id });
-  const id = result[0].id;
-  const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
-  return rows[0];
+  try {
+    const result = await db.insert(projects).values(input).returning({ id: projects.id });
+    const id = result[0].id;
+    const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    return rows[0];
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 
 export async function updateProject(id: number, input: Partial<InsertProject>) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  await db.update(projects).set(input).where(eq(projects.id, id));
-  const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
-  return rows[0];
+  try {
+    await db.update(projects).set(input).where(eq(projects.id, id));
+    const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    return rows[0];
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 
 export async function deleteProject(id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  await db.delete(projects).where(eq(projects.id, id));
-  return { success: true as const };
+  try {
+    await db.delete(projects).where(eq(projects.id, id));
+    return { success: true as const };
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 
 export type EditableSiteSettings = { faqs: FaqItem[]; socialLinks: SocialLink[]; contact: ContactSettings; about: AboutContent };
@@ -238,11 +257,15 @@ export async function getSiteSettings(): Promise<EditableSiteSettings> {
 export async function saveSiteSettings(input: EditableSiteSettings) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
-  const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
-  if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
-  else await db.insert(siteSettings).values(values);
-  return input;
+  try {
+    const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
+    const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
+    if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
+    else await db.insert(siteSettings).values(values);
+    return input;
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 
 export async function createSubmission(input: InsertSubmission) {

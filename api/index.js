@@ -480,26 +480,44 @@ async function ensurePreviewProjects(db) {
   });
   return projectSeedPromise;
 }
+function unwrapDbError(error) {
+  const err = error;
+  const causeMsg = err?.cause?.message;
+  const code = err?.cause?.code ? ` (${err.cause.code})` : "";
+  return new Error(causeMsg ? `${causeMsg}${code}` : err?.message || "Database error");
+}
 async function createProject(input) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  const result = await db.insert(projects).values(input).returning({ id: projects.id });
-  const id = result[0].id;
-  const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
-  return rows[0];
+  try {
+    const result = await db.insert(projects).values(input).returning({ id: projects.id });
+    const id = result[0].id;
+    const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    return rows[0];
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 async function updateProject(id, input) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  await db.update(projects).set(input).where(eq(projects.id, id));
-  const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
-  return rows[0];
+  try {
+    await db.update(projects).set(input).where(eq(projects.id, id));
+    const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+    return rows[0];
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 async function deleteProject(id) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  await db.delete(projects).where(eq(projects.id, id));
-  return { success: true };
+  try {
+    await db.delete(projects).where(eq(projects.id, id));
+    return { success: true };
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 function normalizeProfessionalEmails(value) {
   const defaults = defaultContactSettings.professionalEmails;
@@ -538,11 +556,15 @@ async function getSiteSettings() {
 async function saveSiteSettings(input) {
   const db = await getDb();
   if (!db) throw new Error("Database is not configured");
-  const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
-  const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
-  if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
-  else await db.insert(siteSettings).values(values);
-  return input;
+  try {
+    const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
+    const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
+    if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
+    else await db.insert(siteSettings).values(values);
+    return input;
+  } catch (error) {
+    throw unwrapDbError(error);
+  }
 }
 async function createSubmission(input) {
   const db = await getDb();
