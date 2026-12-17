@@ -402,7 +402,7 @@ async function getDb() {
       const client = postgres(dbUrl, {
         max: 3,
         prepare: false,
-        connect_timeout: 10,
+        connect_timeout: 25,
         ssl: isLocal ? false : { rejectUnauthorized: false }
       });
       await ensureSchema(client);
