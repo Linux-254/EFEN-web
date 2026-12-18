@@ -25,7 +25,7 @@ export const projects = pgTable("projects", {
   detail: text("detail").notNull(),
   category: varchar("category", { length: 100 }).notNull(),
   status: projectStatus("status").default("published").notNull(),
-  imageUrl: varchar("imageUrl", { length: 500 }),
+  imageUrl: text("imageUrl"),
   imageUrls: text("imageUrls"),
   imageMeta: text("imageMeta"),
   publishedAt: timestamp("publishedAt", { withTimezone: true }).defaultNow().notNull(),

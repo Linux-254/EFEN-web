@@ -36,6 +36,11 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
+  // Health check endpoint
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true });
+  });
+
   // tRPC API
   app.use(
     "/api/trpc",
@@ -51,15 +56,19 @@ async function startServer() {
     serveStatic(app);
   }
 
-  const preferredPort = parseInt(process.env.PORT || "3000");
+  // Keep connections alive longer than typical reverse-proxy idle timeouts
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const preferredPort = parseInt(process.env.PORT || "3000", 10);
   const port = await findAvailablePort(preferredPort);
 
   if (port !== preferredPort) {
     console.log(`Port ${preferredPort} is busy, using port ${port} instead`);
   }
 
-  server.listen(port, () => {
-    console.log(`Server running on http://localhost:${port}/`);
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`Server running on http://0.0.0.0:${port}/`);
   });
 }
 

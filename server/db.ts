@@ -1,14 +1,25 @@
 import { asc, desc, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
-import { InsertProject, InsertSubmission, InsertUser, projects, siteSettings, submissions, users } from "../drizzle/schema";
+import { InsertProject, InsertSubmission, InsertUser, Project, Submission, User, projects, siteSettings, submissions, users } from "../drizzle/schema";
 import { AboutContent, ContactSettings, defaultAboutContent, defaultContactSettings, defaultFaqs, defaultSocialLinks, FaqItem, SocialLink } from "../shared/siteContent";
 import { previewProjects } from "./content";
 import { ENV } from "./_core/env";
 
 let _db: ReturnType<typeof drizzle> | null = null;
+let _dbFailedAt: number | null = null;
+const DB_RETRY_COOLDOWN_MS = 30_000;
 let schemaPromise: Promise<void> | null = null;
 let projectSeedPromise: Promise<void> | null = null;
+
+// In-memory fallback stores when DATABASE_URL is unavailable or unreachable
+const memoryUsers = new Map<string, User>();
+let memoryUserId = 1;
+const memoryProjects: Project[] = previewProjects.map((p) => ({ ...p }));
+let memoryProjectId = memoryProjects.reduce((max, p) => Math.max(max, p.id), 0) + 1;
+let memorySettings: EditableSiteSettings | null = null;
+const memorySubmissions: Submission[] = [];
+let memorySubmissionId = 1;
 
 async function ensureSchema(client: ReturnType<typeof postgres>) {
   if (schemaPromise) return schemaPromise;
@@ -39,13 +50,18 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
         "detail" text NOT NULL,
         "category" varchar(100) NOT NULL,
         "status" "project_status" DEFAULT 'published' NOT NULL,
-        "imageUrl" varchar(500),
+        "imageUrl" text,
         "imageUrls" text,
         "imageMeta" text,
         "publishedAt" timestamp with time zone DEFAULT now() NOT NULL,
         "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
         "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+
+      DO $$ BEGIN
+        ALTER TABLE "projects" ALTER COLUMN "imageUrl" TYPE text;
+      EXCEPTION WHEN undefined_table OR undefined_column THEN null;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS "siteSettings" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -72,6 +88,7 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
   })().catch((error) => {
     schemaPromise = null;
     console.warn("[Database] Could not ensure schema:", error);
+    throw error;
   });
   return schemaPromise;
 }
@@ -79,19 +96,22 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
   const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
-  if (!_db && dbUrl) {
+  const retryAllowed = !_dbFailedAt || Date.now() - _dbFailedAt > DB_RETRY_COOLDOWN_MS;
+  if (!_db && retryAllowed && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
       const client = postgres(dbUrl, {
         max: 3,
         prepare: false,
-        connect_timeout: 25,
+        connect_timeout: 12,
         ssl: isLocal ? false : { rejectUnauthorized: false },
       });
       await ensureSchema(client);
       _db = drizzle(client);
+      _dbFailedAt = null;
     } catch (error) {
-      console.warn("[Database] Failed to connect:", error);
+      console.warn("[Database] Failed to connect — using in-memory fallback:", error);
+      _dbFailedAt = Date.now();
       _db = null;
     }
   }
@@ -105,7 +125,31 @@ export async function upsertUser(user: InsertUser): Promise<void> {
 
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot upsert user: database not available");
+    const now = new Date();
+    const existing = memoryUsers.get(user.openId);
+    if (existing) {
+      memoryUsers.set(user.openId, {
+        ...existing,
+        name: user.name !== undefined ? user.name ?? null : existing.name,
+        email: user.email !== undefined ? user.email ?? null : existing.email,
+        loginMethod: user.loginMethod !== undefined ? user.loginMethod ?? null : existing.loginMethod,
+        role: user.role ?? existing.role,
+        lastSignedIn: user.lastSignedIn ?? now,
+        updatedAt: now,
+      });
+    } else {
+      memoryUsers.set(user.openId, {
+        id: memoryUserId++,
+        openId: user.openId,
+        name: user.name ?? null,
+        email: user.email ?? null,
+        loginMethod: user.loginMethod ?? null,
+        role: user.role ?? (user.openId === ENV.ownerOpenId ? "admin" : "user"),
+        createdAt: now,
+        updatedAt: now,
+        lastSignedIn: user.lastSignedIn ?? now,
+      });
+    }
     return;
   }
 
@@ -137,8 +181,7 @@ export async function upsertUser(user: InsertUser): Promise<void> {
 export async function getUserByOpenId(openId: string) {
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot get user: database not available");
-    return undefined;
+    return memoryUsers.get(openId);
   }
 
   const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
@@ -148,7 +191,10 @@ export async function getUserByOpenId(openId: string) {
 
 export async function listProjects(status?: "draft" | "published") {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    const items = status ? memoryProjects.filter((p) => p.status === status) : memoryProjects;
+    return [...items].sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+  }
   try {
     await ensurePreviewProjects(db);
     const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
@@ -192,7 +238,26 @@ function unwrapDbError(error: unknown): Error {
 
 export async function createProject(input: InsertProject) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const now = new Date();
+    const project: Project = {
+      id: memoryProjectId++,
+      slug: input.slug,
+      title: input.title,
+      summary: input.summary,
+      detail: input.detail,
+      category: input.category,
+      status: input.status ?? "published",
+      imageUrl: input.imageUrl ?? null,
+      imageUrls: input.imageUrls ?? null,
+      imageMeta: input.imageMeta ?? null,
+      publishedAt: input.publishedAt ?? now,
+      createdAt: now,
+      updatedAt: now,
+    };
+    memoryProjects.unshift(project);
+    return project;
+  }
   try {
     const result = await db.insert(projects).values(input).returning({ id: projects.id });
     const id = result[0].id;
@@ -205,7 +270,13 @@ export async function createProject(input: InsertProject) {
 
 export async function updateProject(id: number, input: Partial<InsertProject>) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const index = memoryProjects.findIndex((p) => p.id === id);
+    if (index === -1) return undefined;
+    const updated: Project = { ...memoryProjects[index], ...input, updatedAt: new Date() };
+    memoryProjects[index] = updated;
+    return updated;
+  }
   try {
     await db.update(projects).set(input).where(eq(projects.id, id));
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
@@ -217,7 +288,11 @@ export async function updateProject(id: number, input: Partial<InsertProject>) {
 
 export async function deleteProject(id: number) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const index = memoryProjects.findIndex((p) => p.id === id);
+    if (index !== -1) memoryProjects.splice(index, 1);
+    return { success: true as const };
+  }
   try {
     await db.delete(projects).where(eq(projects.id, id));
     return { success: true as const };
@@ -248,7 +323,7 @@ function parseJson<T>(value: string, fallback: T): T {
 export async function getSiteSettings(): Promise<EditableSiteSettings> {
   const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return defaults;
+  if (!db) return memorySettings ?? defaults;
   try {
     const row = (await db.select().from(siteSettings).limit(1))[0];
     if (!row) return defaults;
@@ -267,9 +342,18 @@ export async function getSiteSettings(): Promise<EditableSiteSettings> {
 
 export async function saveSiteSettings(input: EditableSiteSettings) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    memorySettings = input;
+    return input;
+  }
   try {
-    const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
+    const values = {
+      faqs: JSON.stringify(input.faqs),
+      socialLinks: JSON.stringify(input.socialLinks),
+      contact: JSON.stringify(input.contact),
+      about: JSON.stringify(input.about),
+      updatedAt: new Date(),
+    };
     const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
     if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
     else await db.insert(siteSettings).values(values);
@@ -281,7 +365,22 @@ export async function saveSiteSettings(input: EditableSiteSettings) {
 
 export async function createSubmission(input: InsertSubmission) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const submission: Submission = {
+      id: memorySubmissionId++,
+      type: input.type,
+      pathway: input.pathway ?? "opportunity",
+      name: input.name,
+      email: input.email,
+      phone: input.phone ?? null,
+      organization: input.organization ?? null,
+      message: input.message,
+      status: input.status ?? "new",
+      createdAt: new Date(),
+    };
+    memorySubmissions.unshift(submission);
+    return submission;
+  }
   const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
   const id = result[0].id;
   return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
@@ -289,7 +388,7 @@ export async function createSubmission(input: InsertSubmission) {
 
 export async function listSubmissions() {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return [...memorySubmissions];
   try {
     return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
   } catch (error) {
@@ -300,7 +399,12 @@ export async function listSubmissions() {
 
 export async function updateSubmissionStatus(id: number, status: "new" | "read" | "archived") {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const item = memorySubmissions.find((s) => s.id === id);
+    if (!item) return undefined;
+    item.status = status;
+    return item;
+  }
   await db.update(submissions).set({ status }).where(eq(submissions.id, id));
   return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
 }

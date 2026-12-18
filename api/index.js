@@ -248,7 +248,7 @@ var projects = pgTable("projects", {
   detail: text("detail").notNull(),
   category: varchar("category", { length: 100 }).notNull(),
   status: projectStatus("status").default("published").notNull(),
-  imageUrl: varchar("imageUrl", { length: 500 }),
+  imageUrl: text("imageUrl"),
   imageUrls: text("imageUrls"),
   imageMeta: text("imageMeta"),
   publishedAt: timestamp("publishedAt", { withTimezone: true }).defaultNow().notNull(),
@@ -327,8 +327,17 @@ var defaultAboutContent = {
 
 // server/db.ts
 var _db = null;
+var _dbFailedAt = null;
+var DB_RETRY_COOLDOWN_MS = 3e4;
 var schemaPromise = null;
 var projectSeedPromise = null;
+var memoryUsers = /* @__PURE__ */ new Map();
+var memoryUserId = 1;
+var memoryProjects = previewProjects.map((p) => ({ ...p }));
+var memoryProjectId = memoryProjects.reduce((max, p) => Math.max(max, p.id), 0) + 1;
+var memorySettings = null;
+var memorySubmissions = [];
+var memorySubmissionId = 1;
 async function ensureSchema(client) {
   if (schemaPromise) return schemaPromise;
   schemaPromise = (async () => {
@@ -358,13 +367,18 @@ async function ensureSchema(client) {
         "detail" text NOT NULL,
         "category" varchar(100) NOT NULL,
         "status" "project_status" DEFAULT 'published' NOT NULL,
-        "imageUrl" varchar(500),
+        "imageUrl" text,
         "imageUrls" text,
         "imageMeta" text,
         "publishedAt" timestamp with time zone DEFAULT now() NOT NULL,
         "createdAt" timestamp with time zone DEFAULT now() NOT NULL,
         "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+
+      DO $$ BEGIN
+        ALTER TABLE "projects" ALTER COLUMN "imageUrl" TYPE text;
+      EXCEPTION WHEN undefined_table OR undefined_column THEN null;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS "siteSettings" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -391,24 +405,28 @@ async function ensureSchema(client) {
   })().catch((error) => {
     schemaPromise = null;
     console.warn("[Database] Could not ensure schema:", error);
+    throw error;
   });
   return schemaPromise;
 }
 async function getDb() {
   const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
-  if (!_db && dbUrl) {
+  const retryAllowed = !_dbFailedAt || Date.now() - _dbFailedAt > DB_RETRY_COOLDOWN_MS;
+  if (!_db && retryAllowed && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
       const client = postgres(dbUrl, {
         max: 3,
         prepare: false,
-        connect_timeout: 25,
+        connect_timeout: 12,
         ssl: isLocal ? false : { rejectUnauthorized: false }
       });
       await ensureSchema(client);
       _db = drizzle(client);
+      _dbFailedAt = null;
     } catch (error) {
-      console.warn("[Database] Failed to connect:", error);
+      console.warn("[Database] Failed to connect \u2014 using in-memory fallback:", error);
+      _dbFailedAt = Date.now();
       _db = null;
     }
   }
@@ -420,7 +438,31 @@ async function upsertUser(user) {
   }
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot upsert user: database not available");
+    const now = /* @__PURE__ */ new Date();
+    const existing = memoryUsers.get(user.openId);
+    if (existing) {
+      memoryUsers.set(user.openId, {
+        ...existing,
+        name: user.name !== void 0 ? user.name ?? null : existing.name,
+        email: user.email !== void 0 ? user.email ?? null : existing.email,
+        loginMethod: user.loginMethod !== void 0 ? user.loginMethod ?? null : existing.loginMethod,
+        role: user.role ?? existing.role,
+        lastSignedIn: user.lastSignedIn ?? now,
+        updatedAt: now
+      });
+    } else {
+      memoryUsers.set(user.openId, {
+        id: memoryUserId++,
+        openId: user.openId,
+        name: user.name ?? null,
+        email: user.email ?? null,
+        loginMethod: user.loginMethod ?? null,
+        role: user.role ?? (user.openId === ENV.ownerOpenId ? "admin" : "user"),
+        createdAt: now,
+        updatedAt: now,
+        lastSignedIn: user.lastSignedIn ?? now
+      });
+    }
     return;
   }
   const values = { openId: user.openId };
@@ -450,15 +492,17 @@ async function upsertUser(user) {
 async function getUserByOpenId(openId) {
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot get user: database not available");
-    return void 0;
+    return memoryUsers.get(openId);
   }
   const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
   return result.length > 0 ? result[0] : void 0;
 }
 async function listProjects(status) {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    const items = status ? memoryProjects.filter((p) => p.status === status) : memoryProjects;
+    return [...items].sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+  }
   try {
     await ensurePreviewProjects(db);
     const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
@@ -492,7 +536,26 @@ function unwrapDbError(error) {
 }
 async function createProject(input) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const now = /* @__PURE__ */ new Date();
+    const project = {
+      id: memoryProjectId++,
+      slug: input.slug,
+      title: input.title,
+      summary: input.summary,
+      detail: input.detail,
+      category: input.category,
+      status: input.status ?? "published",
+      imageUrl: input.imageUrl ?? null,
+      imageUrls: input.imageUrls ?? null,
+      imageMeta: input.imageMeta ?? null,
+      publishedAt: input.publishedAt ?? now,
+      createdAt: now,
+      updatedAt: now
+    };
+    memoryProjects.unshift(project);
+    return project;
+  }
   try {
     const result = await db.insert(projects).values(input).returning({ id: projects.id });
     const id = result[0].id;
@@ -504,7 +567,13 @@ async function createProject(input) {
 }
 async function updateProject(id, input) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const index = memoryProjects.findIndex((p) => p.id === id);
+    if (index === -1) return void 0;
+    const updated = { ...memoryProjects[index], ...input, updatedAt: /* @__PURE__ */ new Date() };
+    memoryProjects[index] = updated;
+    return updated;
+  }
   try {
     await db.update(projects).set(input).where(eq(projects.id, id));
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
@@ -515,7 +584,11 @@ async function updateProject(id, input) {
 }
 async function deleteProject(id) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const index = memoryProjects.findIndex((p) => p.id === id);
+    if (index !== -1) memoryProjects.splice(index, 1);
+    return { success: true };
+  }
   try {
     await db.delete(projects).where(eq(projects.id, id));
     return { success: true };
@@ -541,7 +614,7 @@ function parseJson(value, fallback) {
 async function getSiteSettings() {
   const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return defaults;
+  if (!db) return memorySettings ?? defaults;
   try {
     const row = (await db.select().from(siteSettings).limit(1))[0];
     if (!row) return defaults;
@@ -559,9 +632,18 @@ async function getSiteSettings() {
 }
 async function saveSiteSettings(input) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    memorySettings = input;
+    return input;
+  }
   try {
-    const values = { faqs: JSON.stringify(input.faqs), socialLinks: JSON.stringify(input.socialLinks), contact: JSON.stringify(input.contact), about: JSON.stringify(input.about) };
+    const values = {
+      faqs: JSON.stringify(input.faqs),
+      socialLinks: JSON.stringify(input.socialLinks),
+      contact: JSON.stringify(input.contact),
+      about: JSON.stringify(input.about),
+      updatedAt: /* @__PURE__ */ new Date()
+    };
     const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
     if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
     else await db.insert(siteSettings).values(values);
@@ -572,14 +654,29 @@ async function saveSiteSettings(input) {
 }
 async function createSubmission(input) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const submission = {
+      id: memorySubmissionId++,
+      type: input.type,
+      pathway: input.pathway ?? "opportunity",
+      name: input.name,
+      email: input.email,
+      phone: input.phone ?? null,
+      organization: input.organization ?? null,
+      message: input.message,
+      status: input.status ?? "new",
+      createdAt: /* @__PURE__ */ new Date()
+    };
+    memorySubmissions.unshift(submission);
+    return submission;
+  }
   const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
   const id = result[0].id;
   return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
 }
 async function listSubmissions() {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return [...memorySubmissions];
   try {
     return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
   } catch (error) {
@@ -589,7 +686,12 @@ async function listSubmissions() {
 }
 async function updateSubmissionStatus(id, status) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not configured");
+  if (!db) {
+    const item = memorySubmissions.find((s) => s.id === id);
+    if (!item) return void 0;
+    item.status = status;
+    return item;
+  }
   await db.update(submissions).set({ status }).where(eq(submissions.id, id));
   return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
 }
@@ -801,41 +903,98 @@ async function storagePut(relKey, data, contentType = "application/octet-stream"
 }
 
 // server/routers.ts
-var projectInput = z2.object({
-  slug: z2.string().min(2).max(160),
-  title: z2.string().min(2).max(180),
-  summary: z2.string().min(10).max(600),
-  detail: z2.string().min(10).max(3e3),
-  category: z2.string().min(2).max(100),
-  status: z2.enum(["draft", "published"]).default("published"),
-  imageUrl: z2.string().url().or(z2.literal("")).nullable().optional(),
-  imageUrls: z2.array(z2.string().url()).max(5).default([]),
-  imageMeta: z2.array(z2.object({ url: z2.string().url(), caption: z2.string().max(240), alt: z2.string().max(240) })).max(5).default([])
+var isValidImageRef = (value) => {
+  if (!value) return true;
+  if (value.startsWith("/")) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+};
+var imageRefSchema = z2.string().trim().refine(isValidImageRef, {
+  message: "Use a valid image URL (https://...) or upload an image."
 });
-var projectUpdate = projectInput.partial().extend({ id: z2.number().int().positive() });
+var optionalEmailSchema = z2.string().trim().refine(
+  (value) => !value || z2.string().email().safeParse(value).success,
+  { message: "Enter a valid email address or leave blank." }
+);
+var optionalUrlSchema = z2.string().trim().refine((value) => {
+  if (!value) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:" || parsed.protocol === "tel:";
+  } catch {
+    return false;
+  }
+}, { message: "Use a full URL starting with https://" });
+var sanitizeSlug = (raw) => raw.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+var projectInput = z2.object({
+  slug: z2.string().trim().min(2).max(160).transform(sanitizeSlug).refine((v) => v.length >= 2, {
+    message: "Slug must include at least 2 letters or numbers."
+  }),
+  title: z2.string().trim().min(2).max(180),
+  summary: z2.string().trim().min(4).max(1200),
+  detail: z2.string().trim().min(4).max(15e3),
+  category: z2.string().trim().min(2).max(100),
+  status: z2.enum(["draft", "published"]).default("published"),
+  imageUrl: imageRefSchema.nullable().optional(),
+  imageUrls: z2.array(imageRefSchema).max(5).default([]),
+  imageMeta: z2.array(z2.object({ url: imageRefSchema, caption: z2.string().trim().max(400), alt: z2.string().trim().max(400) })).max(5).default([])
+});
+var projectUpdate = z2.object({
+  id: z2.number().int().positive(),
+  slug: z2.string().trim().min(2).max(160).transform(sanitizeSlug).refine((v) => v.length >= 2, {
+    message: "Slug must include at least 2 letters or numbers."
+  }).optional(),
+  title: z2.string().trim().min(2).max(180).optional(),
+  summary: z2.string().trim().min(4).max(1200).optional(),
+  detail: z2.string().trim().min(4).max(15e3).optional(),
+  category: z2.string().trim().min(2).max(100).optional(),
+  status: z2.enum(["draft", "published"]).optional(),
+  imageUrl: imageRefSchema.nullable().optional(),
+  imageUrls: z2.array(imageRefSchema).max(5).optional(),
+  imageMeta: z2.array(z2.object({ url: imageRefSchema, caption: z2.string().trim().max(400), alt: z2.string().trim().max(400) })).max(5).optional()
+});
 var submissionInput = z2.object({
   type: z2.enum(["contact", "opportunity"]),
   pathway: z2.enum(["general", "member", "volunteer", "partner", "opportunity"]),
-  name: z2.string().min(2).max(180),
-  email: z2.string().email().max(320),
-  phone: z2.string().max(80).optional().or(z2.literal("")),
-  organization: z2.string().max(180).optional().or(z2.literal("")),
-  message: z2.string().min(10).max(5e3),
+  name: z2.string().trim().min(2).max(180),
+  email: z2.string().trim().email().max(320),
+  phone: z2.string().trim().max(80).optional().or(z2.literal("")),
+  organization: z2.string().trim().max(180).optional().or(z2.literal("")),
+  message: z2.string().trim().min(10).max(5e3),
   website: z2.string().max(200).optional().or(z2.literal(""))
 });
 var settingsInput = z2.object({
-  faqs: z2.array(z2.object({ question: z2.string().min(2).max(240), answer: z2.string().min(2).max(3e3) })).max(30),
-  socialLinks: z2.array(z2.object({ platform: z2.string().min(1).max(40), url: z2.string().url().or(z2.literal("")) })).max(12),
+  faqs: z2.array(z2.object({ question: z2.string().trim().min(1).max(500), answer: z2.string().trim().min(1).max(6e3) })).max(50),
+  socialLinks: z2.array(z2.object({ platform: z2.string().trim().min(1).max(80), url: optionalUrlSchema })).max(20),
   contact: z2.object({
-    email: z2.string().email().or(z2.literal("")),
-    professionalEmails: z2.array(z2.object({ role: z2.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: z2.string().email().or(z2.literal("")) })).max(5),
-    phone: z2.string().max(80),
-    whatsapp: z2.string().max(80),
-    address: z2.string().max(240),
-    safeguardingEmail: z2.string().email().or(z2.literal("")),
-    safeguardingPhone: z2.string().max(80)
+    email: optionalEmailSchema,
+    professionalEmails: z2.array(z2.object({ role: z2.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: optionalEmailSchema })).max(5),
+    phone: z2.string().trim().max(160),
+    whatsapp: z2.string().trim().max(160),
+    address: z2.string().trim().max(400),
+    safeguardingEmail: optionalEmailSchema,
+    safeguardingPhone: z2.string().trim().max(160)
   }),
-  about: z2.object({ intro: z2.string().min(10).max(1e3), purposeTitle: z2.string().min(2).max(240), purposeLead: z2.string().min(10).max(1e3), purposeBody: z2.string().min(10).max(1500), vision: z2.string().min(10).max(1e3), mission: z2.string().min(10).max(1500), valuesTitle: z2.string().min(2).max(240), beliefsTitle: z2.string().min(2).max(240), teamIntroImageUrl: z2.string().url().or(z2.literal("")), teamIntroTitle: z2.string().max(160), teamIntroCaption: z2.string().max(160), coreValues: z2.array(z2.string().min(1).max(80)).max(20), focusAreas: z2.array(z2.string().min(1).max(180)).max(20) })
+  about: z2.object({
+    intro: z2.string().trim().min(1).max(5e3),
+    purposeTitle: z2.string().trim().min(1).max(500),
+    purposeLead: z2.string().trim().min(1).max(3e3),
+    purposeBody: z2.string().trim().min(1).max(1e4),
+    vision: z2.string().trim().min(1).max(3e3),
+    mission: z2.string().trim().min(1).max(5e3),
+    valuesTitle: z2.string().trim().min(1).max(1e3),
+    beliefsTitle: z2.string().trim().min(1).max(1e3),
+    teamIntroImageUrl: imageRefSchema.default(""),
+    teamIntroTitle: z2.string().trim().max(300).default("A network in motion"),
+    teamIntroCaption: z2.string().trim().max(300).default("Connect. Empower. Transform."),
+    coreValues: z2.array(z2.string().trim().min(1).max(160)).max(30).default([]),
+    focusAreas: z2.array(z2.string().trim().min(1).max(300)).max(30).default([])
+  })
 });
 var pinAdminProcedure = publicProcedure.use(({ ctx, next }) => {
   if (!isAdminSession(ctx.req)) {
@@ -854,18 +1013,22 @@ var appRouter = router({
     })
   }),
   projects: router({
-    list: publicProcedure.input(z2.object({ page: z2.number().int().min(1).default(1), pageSize: z2.number().int().min(1).max(12).default(3) }).optional()).query(async ({ input }) => {
+    list: publicProcedure.input(z2.object({ page: z2.number().int().min(1).default(1), pageSize: z2.number().int().min(1).max(24).default(9), category: z2.string().trim().optional() }).optional()).query(async ({ input }) => {
       const page = input?.page ?? 1;
-      const pageSize = input?.pageSize ?? 3;
+      const pageSize = input?.pageSize ?? 9;
+      const category = input?.category?.trim();
       const dbRows = await listProjects("published");
-      const source = dbRows.length ? dbRows : previewProjects;
+      const allSource = dbRows.length ? dbRows : previewProjects;
+      const categories = Array.from(new Set(allSource.map((p) => p.category).filter(Boolean))).sort();
+      const source = category && category.toLowerCase() !== "all" ? allSource.filter((p) => p.category.toLowerCase() === category.toLowerCase()) : allSource;
       const start = (page - 1) * pageSize;
       const items = source.slice(start, start + pageSize);
-      return { items, page, pageSize, hasNext: start + pageSize < source.length, total: source.length };
+      return { items, page, pageSize, hasNext: start + pageSize < source.length, total: source.length, categories };
     }),
     bySlug: publicProcedure.input(z2.object({ slug: z2.string() })).query(async ({ input }) => {
       const rows = await listProjects("published");
-      return rows.find((project) => project.slug === input.slug) ?? previewProjects.find((project) => project.slug === input.slug) ?? null;
+      const source = rows.length ? rows : previewProjects;
+      return source.find((project) => project.slug === input.slug) ?? previewProjects.find((project) => project.slug === input.slug) ?? null;
     })
   }),
   site: router({
@@ -894,26 +1057,87 @@ var appRouter = router({
     }),
     projects: pinAdminProcedure.query(async () => {
       const rows = await listProjects();
-      return rows.length ? rows : previewProjects;
+      return rows;
     }),
     createProject: pinAdminProcedure.input(projectInput).mutation(async ({ input }) => {
-      const { imageUrls, imageMeta, ...rest } = input;
-      return createProject({ ...rest, imageUrl: rest.imageUrl || imageUrls[0] || null, imageUrls: JSON.stringify(imageUrls), imageMeta: JSON.stringify(imageMeta) });
+      const cleanedUrls = input.imageUrls.filter(Boolean);
+      const cleanedMeta = input.imageMeta.filter((m) => m.url);
+      const coverUrl = input.imageUrl || cleanedUrls[0] || null;
+      try {
+        return await createProject({
+          slug: input.slug,
+          title: input.title,
+          summary: input.summary,
+          detail: input.detail,
+          category: input.category,
+          status: input.status,
+          imageUrl: coverUrl,
+          imageUrls: JSON.stringify(cleanedUrls),
+          imageMeta: JSON.stringify(cleanedMeta)
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not create project";
+        if (msg.includes("23505") || msg.toLowerCase().includes("duplicate")) {
+          throw new TRPCError3({ code: "CONFLICT", message: `A project with the slug "${input.slug}" already exists. Choose a unique slug.` });
+        }
+        throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
     }),
     updateProject: pinAdminProcedure.input(projectUpdate).mutation(async ({ input }) => {
-      const { id, ...changes } = input;
-      const { imageUrls, imageMeta, ...rest } = changes;
-      return updateProject(id, { ...rest, imageUrl: rest.imageUrl || imageUrls?.[0] || null, imageUrls: imageUrls ? JSON.stringify(imageUrls) : void 0, imageMeta: imageMeta ? JSON.stringify(imageMeta) : void 0 });
+      const { id, imageUrls, imageMeta, imageUrl, ...rest } = input;
+      const patch = { ...rest, updatedAt: /* @__PURE__ */ new Date() };
+      if (imageUrls !== void 0) {
+        const cleanedUrls = imageUrls.filter(Boolean);
+        patch.imageUrls = JSON.stringify(cleanedUrls);
+        patch.imageUrl = imageUrl !== void 0 ? imageUrl || cleanedUrls[0] || null : cleanedUrls[0] || null;
+      } else if (imageUrl !== void 0) {
+        patch.imageUrl = imageUrl || null;
+      }
+      if (imageMeta !== void 0) {
+        patch.imageMeta = JSON.stringify(imageMeta.filter((m) => m.url));
+      }
+      try {
+        const updated = await updateProject(id, patch);
+        if (!updated) throw new TRPCError3({ code: "NOT_FOUND", message: "Project not found" });
+        return updated;
+      } catch (err) {
+        if (err instanceof TRPCError3) throw err;
+        const msg = err instanceof Error ? err.message : "Could not update project";
+        if (msg.includes("23505") || msg.toLowerCase().includes("duplicate")) {
+          throw new TRPCError3({ code: "CONFLICT", message: "Another project already uses that slug. Choose a unique slug." });
+        }
+        throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
     }),
-    uploadProjectImage: pinAdminProcedure.input(z2.object({ filename: z2.string().min(1).max(180), contentType: z2.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]), data: z2.string().min(100).max(12e6) })).mutation(async ({ input }) => {
+    uploadProjectImage: pinAdminProcedure.input(z2.object({ filename: z2.string().min(1).max(180), contentType: z2.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]), data: z2.string().min(32).max(12e6) })).mutation(async ({ input }) => {
       const bytes = Buffer.from(input.data, "base64");
       if (bytes.length > 8 * 1024 * 1024) throw new TRPCError3({ code: "BAD_REQUEST", message: "Image must be 8 MB or smaller" });
-      const safeName = input.filename.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(-120);
-      return storagePut(`efen/projects/${Date.now()}-${safeName}`, bytes, input.contentType);
+      if (ENV.forgeApiUrl && ENV.forgeApiKey) {
+        try {
+          const safeName = input.filename.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(-120);
+          return await storagePut(`efen/projects/${Date.now()}-${safeName}`, bytes, input.contentType);
+        } catch (err) {
+          console.warn("[Upload] External storage failed, falling back to inline WebP data URL:", err);
+        }
+      }
+      if (bytes.length > 2 * 1024 * 1024) {
+        throw new TRPCError3({ code: "BAD_REQUEST", message: "Compressed image is still too large (max 2 MB). Try a smaller photo or paste an external image URL." });
+      }
+      return {
+        key: `inline-${Date.now()}`,
+        url: `data:${input.contentType};base64,${input.data}`
+      };
     }),
     deleteProject: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive() })).mutation(async ({ input }) => deleteProject(input.id)),
     settings: pinAdminProcedure.query(async () => getSiteSettings()),
-    updateSettings: pinAdminProcedure.input(settingsInput).mutation(async ({ input }) => saveSiteSettings(input)),
+    updateSettings: pinAdminProcedure.input(settingsInput).mutation(async ({ input }) => {
+      try {
+        return await saveSiteSettings(input);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not save site settings";
+        throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
+    }),
     submissions: pinAdminProcedure.query(async () => listSubmissions()),
     updateSubmissionStatus: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive(), status: z2.enum(["new", "read", "archived"]) })).mutation(async ({ input }) => updateSubmissionStatus(input.id, input.status))
   })
@@ -940,11 +1164,8 @@ var GET_USER_INFO_WITH_JWT_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInf
 var OAuthService = class {
   constructor(client) {
     this.client = client;
-    console.log("[OAuth] Initialized with baseURL:", ENV.oAuthServerUrl);
-    if (!ENV.oAuthServerUrl) {
-      console.error(
-        "[OAuth] ERROR: OAUTH_SERVER_URL is not configured! Set OAUTH_SERVER_URL environment variable."
-      );
+    if (ENV.oAuthServerUrl) {
+      console.log("[OAuth] Initialized with baseURL:", ENV.oAuthServerUrl);
     }
   }
   decodeState(state) {
@@ -1065,7 +1286,6 @@ var SDKServer = class {
   }
   async verifySession(cookieValue) {
     if (!cookieValue) {
-      console.warn("[Auth] Missing session cookie");
       return null;
     }
     try {

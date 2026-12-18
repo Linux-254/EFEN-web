@@ -8,12 +8,19 @@ import App from "./App";
 import { startLogin } from "./const";
 import "./index.css";
 
+const isTransientNetworkError = (error: unknown) => {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message.toLowerCase();
+  return msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed") || error.name === "AbortError";
+};
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 30_000,
       gcTime: 5 * 60_000,
-      retry: 1,
+      retry: (failureCount, error) => (isTransientNetworkError(error) ? failureCount < 2 : failureCount < 1),
+      retryDelay: (attemptIndex) => Math.min(750 * 2 ** attemptIndex, 3000),
       refetchOnWindowFocus: false,
     },
   },
@@ -34,7 +41,9 @@ queryClient.getQueryCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.query.state.error;
     redirectToLoginIfUnauthorized(error);
-    console.error("[API Query Error]", error);
+    if (!isTransientNetworkError(error)) {
+      console.error("[API Query Error]", error);
+    }
   }
 });
 
