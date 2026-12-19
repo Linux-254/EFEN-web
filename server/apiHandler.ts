@@ -24,17 +24,30 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
-// Path normalizer: if Vercel stripped or rewrote the path, restore the tRPC procedure path
+app.get(["/api/health", "/health"], (_req, res) => {
+  res.status(200).json({ ok: true });
+});
+
+// Path normalizer: if Vercel stripped or rewrote the path, restore the tRPC procedure path without losing query params
 app.use((req, _res, next) => {
-  const matched = (req.headers["x-matched-path"] as string) || req.originalUrl || "";
+  const rawOriginal = req.originalUrl || req.url || "";
+  const queryIndex = rawOriginal.indexOf("?");
+  const queryString = queryIndex >= 0 ? rawOriginal.slice(queryIndex) : "";
+  const matched = (req.headers["x-matched-path"] as string) || rawOriginal;
+
+  let nextPath: string | null = null;
   if (matched.includes("/api/trpc/")) {
-    req.url = matched.slice(matched.indexOf("/api/trpc/") + "/api/trpc".length);
+    nextPath = matched.slice(matched.indexOf("/api/trpc/") + "/api/trpc".length);
   } else if (matched.includes("/trpc/")) {
-    req.url = matched.slice(matched.indexOf("/trpc/") + "/trpc".length);
+    nextPath = matched.slice(matched.indexOf("/trpc/") + "/trpc".length);
   } else if (req.url.startsWith("/api/trpc/")) {
-    req.url = req.url.slice("/api/trpc".length);
+    nextPath = req.url.slice("/api/trpc".length);
   } else if (req.url.startsWith("/trpc/")) {
-    req.url = req.url.slice("/trpc".length);
+    nextPath = req.url.slice("/trpc".length);
+  }
+
+  if (nextPath !== null) {
+    req.url = nextPath.includes("?") ? nextPath : `${nextPath}${queryString}`;
   }
   next();
 });

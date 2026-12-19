@@ -3,7 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { COOKIE_NAME } from "../shared/const";
 import { previewProjects } from "./content";
 import { clearAdminSession, establishAdminSession, hasConfiguredAdminPin, isAdminSession } from "./adminAccess";
-import { createProject, createSubmission, deleteProject, getSiteSettings, listProjects, listSubmissions, saveSiteSettings, updateProject, updateSubmissionStatus } from "./db";
+import { createProject, createSubmission, deleteProject, getDb, getSiteSettings, getStorageStatus, listProjects, listSubmissions, saveSiteSettings, updateProject, updateSubmissionStatus } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
@@ -31,15 +31,28 @@ const optionalEmailSchema = z.string().trim().refine(
   { message: "Enter a valid email address or leave blank." }
 );
 
-const optionalUrlSchema = z.string().trim().refine((value) => {
-  if (!value) return true;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:" || parsed.protocol === "tel:";
-  } catch {
-    return false;
+const normalizeSocialUrl = (value: string) => {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
   }
-}, { message: "Use a full URL starting with https://" });
+  return trimmed;
+};
+
+const optionalUrlSchema = z
+  .string()
+  .transform(normalizeSocialUrl)
+  .refine((value) => {
+    if (!value) return true;
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:" || parsed.protocol === "tel:";
+    } catch {
+      return false;
+    }
+  }, { message: "Use a full URL starting with https://" });
 
 const sanitizeSlug = (raw: string) =>
   raw
@@ -90,8 +103,11 @@ const submissionInput = z.object({
 });
 
 const settingsInput = z.object({
-  faqs: z.array(z.object({ question: z.string().trim().min(1).max(500), answer: z.string().trim().min(1).max(6000) })).max(50),
-  socialLinks: z.array(z.object({ platform: z.string().trim().min(1).max(80), url: optionalUrlSchema })).max(20),
+  faqs: z.array(z.object({
+    question: z.string().trim().min(1, "Question is required").max(500),
+    answer: z.string().trim().min(1, "Answer is required").max(6000),
+  })).max(50),
+  socialLinks: z.array(z.object({ platform: z.string().trim().min(1, "Platform name is required").max(80), url: optionalUrlSchema })).max(20),
   contact: z.object({
     email: optionalEmailSchema,
     professionalEmails: z.array(z.object({ role: z.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: optionalEmailSchema })).max(5),
@@ -102,19 +118,19 @@ const settingsInput = z.object({
     safeguardingPhone: z.string().trim().max(160),
   }),
   about: z.object({
-    intro: z.string().trim().min(1).max(5000),
-    purposeTitle: z.string().trim().min(1).max(500),
-    purposeLead: z.string().trim().min(1).max(3000),
-    purposeBody: z.string().trim().min(1).max(10000),
-    vision: z.string().trim().min(1).max(3000),
-    mission: z.string().trim().min(1).max(5000),
-    valuesTitle: z.string().trim().min(1).max(1000),
-    beliefsTitle: z.string().trim().min(1).max(1000),
+    intro: z.string().trim().max(5000),
+    purposeTitle: z.string().trim().max(500),
+    purposeLead: z.string().trim().max(3000),
+    purposeBody: z.string().trim().max(10000),
+    vision: z.string().trim().max(3000),
+    mission: z.string().trim().max(5000),
+    valuesTitle: z.string().trim().max(1000),
+    beliefsTitle: z.string().trim().max(1000),
     teamIntroImageUrl: imageRefSchema.default(""),
     teamIntroTitle: z.string().trim().max(300).default("A network in motion"),
     teamIntroCaption: z.string().trim().max(300).default("Connect. Empower. Transform."),
-    coreValues: z.array(z.string().trim().min(1).max(160)).max(30).default([]),
-    focusAreas: z.array(z.string().trim().min(1).max(300)).max(30).default([]),
+    coreValues: z.array(z.string().trim().min(1).max(500)).max(30).default([]),
+    focusAreas: z.array(z.string().trim().min(1).max(500)).max(30).default([]),
   }),
 });
 
@@ -166,13 +182,21 @@ export const appRouter = router({
     }),
   }),
   admin: router({
-    status: publicProcedure.query(({ ctx }) => ({
-      authenticated: isAdminSession(ctx.req),
-      pinConfigured: hasConfiguredAdminPin(),
-      previewMode: false,
-      production: ENV.isProduction,
-      configurationError: null,
-    })),
+    status: publicProcedure.query(async ({ ctx }) => {
+      const authenticated = isAdminSession(ctx.req);
+      if (authenticated) {
+        await getDb();
+      }
+      const storage = getStorageStatus();
+      return {
+        authenticated,
+        pinConfigured: hasConfiguredAdminPin(),
+        previewMode: storage.mode === "memory",
+        storage,
+        production: ENV.isProduction,
+        configurationError: null,
+      };
+    }),
     login: publicProcedure.input(z.object({ pin: z.string().min(1).max(64) })).mutation(({ ctx, input }) => {
       return establishAdminSession(ctx.req, ctx.res, input.pin);
     }),
@@ -253,7 +277,14 @@ export const appRouter = router({
         url: `data:${input.contentType};base64,${input.data}`,
       };
     }),
-    deleteProject: pinAdminProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ input }) => deleteProject(input.id)),
+    deleteProject: pinAdminProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ input }) => {
+      try {
+        return await deleteProject(input.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not delete project";
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
+    }),
     settings: pinAdminProcedure.query(async () => getSiteSettings()),
     updateSettings: pinAdminProcedure.input(settingsInput).mutation(async ({ input }) => {
       try {
@@ -264,7 +295,14 @@ export const appRouter = router({
       }
     }),
     submissions: pinAdminProcedure.query(async () => listSubmissions()),
-    updateSubmissionStatus: pinAdminProcedure.input(z.object({ id: z.number().int().positive(), status: z.enum(["new", "read", "archived"]) })).mutation(async ({ input }) => updateSubmissionStatus(input.id, input.status)),
+    updateSubmissionStatus: pinAdminProcedure.input(z.object({ id: z.number().int().positive(), status: z.enum(["new", "read", "archived"]) })).mutation(async ({ input }) => {
+      try {
+        return await updateSubmissionStatus(input.id, input.status);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not update message status";
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
+    }),
   }),
 });
 

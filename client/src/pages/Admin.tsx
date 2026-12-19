@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
@@ -137,6 +138,28 @@ function toSlug(value: string): string {
     .replace(/^-|-$/g, "");
 }
 
+function normalizeSocialUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+function useBeforeUnloadGuard(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [active]);
+}
+
 async function prepareImageUpload(file: File): Promise<{ data: string; contentType: "image/webp"; filename: string }> {
   const source = await new Promise<HTMLImageElement>((resolve, reject) => {
     const reader = new FileReader();
@@ -257,8 +280,9 @@ function ProjectEditor({
 }: {
   project: ProjectDraft & { id?: number };
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (savedSlug?: string) => void;
 }) {
+  const utils = trpc.useUtils();
   const [draft, setDraft] = useState<ProjectDraft>(() => {
     const initialUrls = project.imageUrls.length
       ? project.imageUrls
@@ -271,36 +295,60 @@ function ProjectEditor({
     });
     return { ...project, imageUrls: initialUrls, imageMeta: initialMeta };
   });
+  const [dirty, setDirty] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [slugTouched, setSlugTouched] = useState(Boolean(project.id));
   const [previewOpen, setPreviewOpen] = useState(false);
   const [uploadingIndex, setUploadingIndex] = useState<number | null>(null);
 
+  useBeforeUnloadGuard(dirty);
+
   const create = trpc.admin.createProject.useMutation({
-    onSuccess: () => {
+    onSuccess: (created) => {
+      setDirty(false);
+      setSaveError(null);
       toast.success(draft.status === "published" ? "Project published" : "Draft saved");
-      onSaved();
+      onSaved(created?.slug);
       onClose();
     },
-    onError: (err) => toast.error("Could not create project", { description: formatApiError(err) }),
+    onError: (err) => {
+      const msg = formatApiError(err);
+      setSaveError(msg);
+      utils.admin.status.invalidate();
+      toast.error("Could not create project", { description: msg });
+    },
   });
 
   const update = trpc.admin.updateProject.useMutation({
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      setDirty(false);
+      setSaveError(null);
       toast.success("Project updated");
-      onSaved();
+      onSaved(updated?.slug);
       onClose();
     },
-    onError: (err) => toast.error("Could not update project", { description: formatApiError(err) }),
+    onError: (err) => {
+      const msg = formatApiError(err);
+      setSaveError(msg);
+      utils.admin.status.invalidate();
+      toast.error("Could not update project", { description: msg });
+    },
   });
 
   const upload = trpc.admin.uploadProjectImage.useMutation();
   const isEdit = Boolean(project.id);
 
+  const mutateDraft = (updater: (current: ProjectDraft) => ProjectDraft) => {
+    setDirty(true);
+    setSaveError(null);
+    setDraft(updater);
+  };
+
   const setField = <K extends keyof ProjectDraft>(key: K, value: ProjectDraft[K]) =>
-    setDraft((current) => ({ ...current, [key]: value }));
+    mutateDraft((current) => ({ ...current, [key]: value }));
 
   const handleTitleChange = (value: string) => {
-    setDraft((current) => ({
+    mutateDraft((current) => ({
       ...current,
       title: value,
       slug: !slugTouched ? toSlug(value) : current.slug,
@@ -308,20 +356,20 @@ function ProjectEditor({
   };
 
   const setImageUrlAt = (index: number, value: string) =>
-    setDraft((current) => {
+    mutateDraft((current) => {
       const nextUrls = current.imageUrls.map((img, i) => (i === index ? value : img));
       const nextMeta = current.imageMeta.map((m, i) => (i === index ? { ...m, url: value } : m));
       return { ...current, imageUrls: nextUrls, imageMeta: nextMeta, imageUrl: nextUrls.find(Boolean) ?? "" };
     });
 
   const setImageMetaAt = (index: number, key: "caption" | "alt", value: string) =>
-    setDraft((current) => ({
+    mutateDraft((current) => ({
       ...current,
       imageMeta: current.imageMeta.map((m, i) => (i === index ? { ...m, [key]: value } : m)),
     }));
 
   const addImageSlot = () =>
-    setDraft((current) =>
+    mutateDraft((current) =>
       current.imageUrls.length < 5
         ? {
             ...current,
@@ -332,14 +380,14 @@ function ProjectEditor({
     );
 
   const removeImageSlot = (index: number) =>
-    setDraft((current) => {
+    mutateDraft((current) => {
       const nextUrls = current.imageUrls.filter((_, i) => i !== index);
       const nextMeta = current.imageMeta.filter((_, i) => i !== index);
       return { ...current, imageUrls: nextUrls, imageMeta: nextMeta, imageUrl: nextUrls.find(Boolean) ?? "" };
     });
 
   const moveImageSlot = (index: number, direction: -1 | 1) => {
-    setDraft((current) => {
+    mutateDraft((current) => {
       const target = index + direction;
       if (target < 0 || target >= current.imageUrls.length) return current;
       const nextUrls = [...current.imageUrls];
@@ -352,7 +400,7 @@ function ProjectEditor({
 
   const makeCover = (index: number) => {
     if (index === 0) return;
-    setDraft((current) => {
+    mutateDraft((current) => {
       const nextUrls = [...current.imageUrls];
       const nextMeta = [...current.imageMeta];
       const [movedUrl] = nextUrls.splice(index, 1);
@@ -377,7 +425,7 @@ function ProjectEditor({
       const prepared = await prepareImageUpload(file);
       upload.mutate(prepared, {
         onSuccess: (result) => {
-          setDraft((current) => {
+          mutateDraft((current) => {
             const nextUrls = current.imageUrls.map((img, i) => (i === index ? result.url : img));
             const nextMeta = current.imageMeta.map((m, i) =>
               i === index ? { ...m, url: result.url, alt: m.alt || current.title } : m
@@ -444,6 +492,19 @@ function ProjectEditor({
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close editor"><X size={18} /></button>
         </div>
+
+        {saveError && (
+          <div className="admin-inline-alert error" role="alert">
+            <AlertTriangle size={16} />
+            <div>
+              <strong>Project could not be saved</strong>
+              <p>{saveError}</p>
+            </div>
+            <button type="button" className="icon-button" onClick={() => setSaveError(null)} aria-label="Dismiss error">
+              <X size={15} />
+            </button>
+          </div>
+        )}
 
         <div className="admin-form-grid">
           <label>
@@ -679,28 +740,62 @@ function ProfessionalEmailsEditor({
   );
 }
 
-function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () => void }) {
+function SettingsEditor({
+  data,
+  onDirtyChange,
+}: {
+  data: SettingsDraft;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
+  const utils = trpc.useUtils();
   const [draft, setDraft] = useState<SettingsDraft>(data);
   const [dirty, setDirty] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [uploadingTeam, setUploadingTeam] = useState(false);
+  const alertRef = useRef<HTMLDivElement | null>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+
+  useBeforeUnloadGuard(dirty);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  // Only sync from server data when there are no unsaved edits, so background refetches never wipe the user's draft.
+  useEffect(() => {
+    if (!dirtyRef.current) {
+      setDraft(data);
+    }
+  }, [data]);
+
   const upload = trpc.admin.uploadProjectImage.useMutation();
 
   const updateSettings = trpc.admin.updateSettings.useMutation({
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      setDraft(saved);
       setDirty(false);
+      setSaveError(null);
+      setLastSavedAt(new Date());
+      utils.admin.settings.setData(undefined, saved);
+      utils.site.settings.setData(undefined, saved);
+      utils.admin.settings.invalidate();
+      utils.site.settings.invalidate();
       toast.success("Site settings saved", { description: "Public content, FAQs, social links and contacts are now updated." });
-      onSaved();
     },
-    onError: (err) => toast.error("Settings could not be saved", { description: formatApiError(err) }),
+    onError: (err) => {
+      const msg = formatApiError(err);
+      setSaveError(msg);
+      utils.admin.status.invalidate();
+      toast.error("Settings could not be saved", { description: msg });
+      requestAnimationFrame(() => alertRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    },
   });
-
-  useEffect(() => {
-    setDraft(data);
-    setDirty(false);
-  }, [data]);
 
   const mutateDraft = (updater: (current: SettingsDraft) => SettingsDraft) => {
     setDirty(true);
+    setSaveError(null);
     setDraft(updater);
   };
 
@@ -746,15 +841,23 @@ function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () =>
 
   const save = (event: FormEvent) => {
     event.preventDefault();
-    const cleanedFaqs = draft.faqs.filter((f) => f.question.trim() || f.answer.trim());
-    const cleanedSocials = draft.socialLinks.filter((s) => s.platform.trim());
+    const cleanedFaqs = draft.faqs
+      .map((f) => ({ question: f.question.trim(), answer: f.answer.trim() }))
+      .filter((f) => f.question || f.answer);
+    const cleanedSocials = draft.socialLinks
+      .map((s) => ({ platform: s.platform.trim(), url: normalizeSocialUrl(s.url) }))
+      .filter((s) => s.platform);
     updateSettings.mutate({
       faqs: cleanedFaqs,
       socialLinks: cleanedSocials,
       contact: {
         ...draft.contact,
         email: draft.contact.email.trim(),
+        phone: draft.contact.phone.trim(),
+        whatsapp: draft.contact.whatsapp.trim(),
+        address: draft.contact.address.trim(),
         safeguardingEmail: draft.contact.safeguardingEmail.trim(),
+        safeguardingPhone: draft.contact.safeguardingPhone.trim(),
         professionalEmails: draft.contact.professionalEmails.map((entry) => ({
           ...entry,
           email: entry.email.trim(),
@@ -780,11 +883,29 @@ function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () =>
           <span className="eyebrow"><i className="eyebrow-line" /> Site content</span>
           <h2>Keep the public information current.</h2>
           <p>These settings update the FAQs page, footer social links, homepage team intro, About page, and official contact details.</p>
+          {lastSavedAt && !dirty && (
+            <p className="admin-saved-note">
+              <Check size={14} /> Last saved at {lastSavedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+            </p>
+          )}
         </div>
         <button className="button button-dark whitespace-nowrap shrink-0" type="submit" disabled={updateSettings.isPending || uploadingTeam}>
           {updateSettings.isPending ? <><Loader2 size={16} className="spin" /> Saving…</> : <><Save size={16} /> Save site settings</>}
         </button>
       </div>
+
+      {saveError && (
+        <div ref={alertRef} className="admin-inline-alert error" role="alert">
+          <AlertTriangle size={16} />
+          <div>
+            <strong>Settings could not be saved</strong>
+            <p>{saveError}</p>
+          </div>
+          <button type="button" className="icon-button" onClick={() => setSaveError(null)} aria-label="Dismiss error">
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       <div className="admin-settings-block">
         <div className="admin-settings-title">
@@ -945,21 +1066,21 @@ function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () =>
             <input value={draft.about.beliefsTitle} onChange={(e) => updateAbout("beliefsTitle", e.target.value)} />
           </label>
           <label>
-            <span className="admin-label-row"><span>Core values</span><small>One per line</small></span>
+            <span className="admin-label-row"><span>Core values</span><small>One per line (or Title: Description)</small></span>
             <textarea
-              rows={4}
+              rows={5}
               value={(draft.about.coreValues ?? []).join("\n")}
               onChange={(e) => updateAbout("coreValues", e.target.value.split("\n"))}
-              placeholder={"Unity\nEmpowerment\nService"}
+              placeholder={"Unity: Friendship, solidarity and meaningful relationships.\nEmpowerment: Skills, confidence, knowledge and opportunity."}
             />
           </label>
           <label>
             <span className="admin-label-row"><span>Focus areas</span><small>One per line</small></span>
             <textarea
-              rows={4}
+              rows={5}
               value={(draft.about.focusAreas ?? []).join("\n")}
               onChange={(e) => updateAbout("focusAreas", e.target.value.split("\n"))}
-              placeholder={"Economic empowerment\nSkills development"}
+              placeholder={"Lifelong friendships & social support\nEconomic empowerment & financial literacy"}
             />
           </label>
         </div>
@@ -987,9 +1108,13 @@ function SettingsEditor({ data, onSaved }: { data: SettingsDraft; onSaved: () =>
 
       {dirty && (
         <div className="admin-sticky-savebar">
-          <span>You have unsaved changes to site settings.</span>
+          <span>
+            {saveError
+              ? "Save failed — fix the error above and try again."
+              : "You have unsaved changes to site settings."}
+          </span>
           <div className="admin-sticky-actions">
-            <button type="button" className="text-button" onClick={() => { setDraft(data); setDirty(false); }}>
+            <button type="button" className="text-button" onClick={() => { setDraft(data); setDirty(false); setSaveError(null); }}>
               Discard
             </button>
             <button className="button button-dark whitespace-nowrap shrink-0" type="submit" disabled={updateSettings.isPending || uploadingTeam}>
@@ -1083,6 +1208,8 @@ function AdminStudio() {
   const [section, setSection] = useState<"projects" | "content" | "inbox">("projects");
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "published" | "draft">("all");
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
 
   const remove = trpc.admin.deleteProject.useMutation({
     onSuccess: () => {
@@ -1091,17 +1218,25 @@ function AdminStudio() {
       utils.admin.projects.invalidate();
       utils.projects.list.invalidate();
     },
-    onError: (err) => toast.error("Could not delete project", { description: formatApiError(err) }),
+    onError: (err) => {
+      utils.admin.status.invalidate();
+      toast.error("Could not delete project", { description: formatApiError(err) });
+    },
   });
 
   const toggleStatus = trpc.admin.updateProject.useMutation({
+    onMutate: (variables) => setTogglingId(variables.id),
     onSuccess: (updated) => {
       toast.success(updated.status === "published" ? "Project published" : "Moved to draft");
       utils.admin.projects.invalidate();
       utils.projects.list.invalidate();
       utils.projects.bySlug.invalidate({ slug: updated.slug });
     },
-    onError: (err) => toast.error("Could not change status", { description: formatApiError(err) }),
+    onError: (err) => {
+      utils.admin.status.invalidate();
+      toast.error("Could not change status", { description: formatApiError(err) });
+    },
+    onSettled: () => setTogglingId(null),
   });
 
   const logout = trpc.admin.logout.useMutation({
@@ -1178,6 +1313,32 @@ function AdminStudio() {
           </div>
         </div>
 
+        {status.data?.storage?.mode === "error" && (
+          <div className="admin-inline-alert error" role="alert">
+            <AlertTriangle size={18} />
+            <div>
+              <strong>Database connection unavailable</strong>
+              <p>
+                {status.data.storage.error || "Could not reach the configured PostgreSQL database."}{" "}
+                Saves are paused so your changes are not lost. Check that your database is active and <code>DATABASE_URL</code> uses the transaction pooler.
+              </p>
+            </div>
+            <button type="button" className="small-admin-button" onClick={() => status.refetch()}>
+              Retry connection
+            </button>
+          </div>
+        )}
+
+        {status.data?.storage?.mode === "memory" && (
+          <div className="admin-inline-alert info" role="status">
+            <Settings2 size={16} />
+            <div>
+              <strong>Preview storage active</strong>
+              <p>No database URL is configured in this preview environment. Edits work right away but reset when the server restarts.</p>
+            </div>
+          </div>
+        )}
+
         <div className="admin-stats">
           <div>
             <span>Projects in library</span>
@@ -1201,7 +1362,7 @@ function AdminStudio() {
             <FolderPlus size={16} /> Projects
           </button>
           <button className={section === "content" ? "active" : ""} onClick={() => setSection("content")}>
-            <HelpCircle size={16} /> FAQs &amp; contacts
+            <HelpCircle size={16} /> FAQs &amp; contacts {settingsDirty && <i className="admin-unsaved-dot" title="Unsaved changes" />}
           </button>
           <button className={section === "inbox" ? "active" : ""} onClick={() => setSection("inbox")}>
             <Inbox size={16} /> Inbox {newMessageCount ? <b>{newMessageCount}</b> : null}
@@ -1244,7 +1405,21 @@ function AdminStudio() {
               </div>
             </div>
 
-            {filteredProjects.length ? (
+            {projects.isLoading && !projects.data ? (
+              <div className="admin-empty-inbox">
+                <Loader2 className="spin" size={24} />
+                <h3>Loading projects…</h3>
+              </div>
+            ) : projects.isError && !projects.data ? (
+              <div className="admin-empty-inbox">
+                <AlertTriangle size={24} />
+                <h3>Could not load projects.</h3>
+                <p>{formatApiError(projects.error)}</p>
+                <button type="button" className="button button-dark" onClick={() => projects.refetch()}>
+                  Try again
+                </button>
+              </div>
+            ) : filteredProjects.length ? (
               <div className="admin-project-list">
                 {filteredProjects.map((project) => {
                   const cover = getProjectCover(project);
@@ -1272,7 +1447,7 @@ function AdminStudio() {
                         <button
                           type="button"
                           className="admin-status-toggle"
-                          disabled={toggleStatus.isPending}
+                          disabled={togglingId === project.id}
                           onClick={() =>
                             toggleStatus.mutate({
                               id: project.id,
@@ -1281,7 +1456,13 @@ function AdminStudio() {
                           }
                           title={project.status === "published" ? "Move to draft" : "Publish project"}
                         >
-                          {project.status === "published" ? "Unpublish" : "Publish"}
+                          {togglingId === project.id ? (
+                            <><Loader2 size={13} className="spin" /> Updating…</>
+                          ) : project.status === "published" ? (
+                            "Unpublish"
+                          ) : (
+                            "Publish"
+                          )}
                         </button>
                         {project.status === "published" && (
                           <Link href={`/work/${project.slug}`} className="admin-icon-link" title="View on Our Work" aria-label={`View ${project.title}`}>
@@ -1331,15 +1512,28 @@ function AdminStudio() {
           </>
         )}
 
-        {section === "content" && settings.data && (
-          <SettingsEditor
-            data={settings.data}
-            onSaved={() => {
-              utils.admin.settings.invalidate();
-              utils.site.settings.invalidate();
-            }}
-          />
-        )}
+        {/* Keep SettingsEditor mounted once loaded so switching tabs never discards unsaved edits. */}
+        <div hidden={section !== "content"}>
+          {settings.isLoading && !settings.data && (
+            <div className="admin-empty-inbox">
+              <Loader2 className="spin" size={24} />
+              <h3>Loading site settings…</h3>
+            </div>
+          )}
+          {settings.isError && !settings.data && (
+            <div className="admin-empty-inbox">
+              <AlertTriangle size={24} />
+              <h3>Could not load site settings.</h3>
+              <p>{formatApiError(settings.error)}</p>
+              <button type="button" className="button button-dark" onClick={() => settings.refetch()}>
+                Try again
+              </button>
+            </div>
+          )}
+          {settings.data && (
+            <SettingsEditor data={settings.data} onDirtyChange={setSettingsDirty} />
+          )}
+        </div>
 
         {section === "inbox" && <SubmissionsPanel />}
 
@@ -1347,10 +1541,11 @@ function AdminStudio() {
           <ProjectEditor
             project={editing}
             onClose={() => setEditing(null)}
-            onSaved={() => {
+            onSaved={(savedSlug) => {
               utils.admin.projects.invalidate();
               utils.projects.list.invalidate();
               if (editing.slug) utils.projects.bySlug.invalidate({ slug: editing.slug });
+              if (savedSlug && savedSlug !== editing.slug) utils.projects.bySlug.invalidate({ slug: savedSlug });
             }}
           />
         )}

@@ -8,9 +8,59 @@ import { ENV } from "./_core/env";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _dbFailedAt: number | null = null;
-const DB_RETRY_COOLDOWN_MS = 30_000;
+let _lastDbError: string | null = null;
+const DB_RETRY_COOLDOWN_MS = 10_000;
 let schemaPromise: Promise<void> | null = null;
 let projectSeedPromise: Promise<void> | null = null;
+
+export type StorageMode = "database" | "memory" | "error";
+export type StorageStatus = { mode: StorageMode; configured: boolean; error: string | null };
+
+function getConfiguredDbUrl() {
+  return (ENV.databaseUrl || process.env.DATABASE_URL || "").trim();
+}
+
+export function getStorageStatus(): StorageStatus {
+  const configured = Boolean(getConfiguredDbUrl());
+  if (!configured) return { mode: "memory", configured: false, error: null };
+  if (_db) return { mode: "database", configured: true, error: null };
+  if (_lastDbError) return { mode: "error", configured: true, error: _lastDbError };
+  return { mode: "database", configured: true, error: null };
+}
+
+function isConnectionError(error: unknown): boolean {
+  const err = error as { code?: string; message?: string; cause?: { code?: string; message?: string; errors?: Array<{ code?: string; message?: string }> } };
+  const code = String(err?.cause?.code || err?.cause?.errors?.[0]?.code || err?.code || "").toUpperCase();
+  const msg = String(err?.cause?.message || err?.cause?.errors?.[0]?.message || err?.message || "").toLowerCase();
+  return (
+    ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EHOSTUNREACH", "57P01", "57P03", "08000", "08003", "08006", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED"].includes(code) ||
+    msg.includes("connection") ||
+    msg.includes("timeout") ||
+    msg.includes("terminated") ||
+    msg.includes("econnrefused") ||
+    msg.includes("enotfound")
+  );
+}
+
+function resetDbOnConnectionFailure(error: unknown) {
+  if (isConnectionError(error)) {
+    const clean = unwrapDbError(error).message;
+    _lastDbError = clean;
+    _db = null;
+    _dbFailedAt = Date.now();
+    schemaPromise = null;
+  }
+}
+
+function assertWritableOrMemory(db: ReturnType<typeof drizzle> | null): asserts db is ReturnType<typeof drizzle> {
+  if (!db && getConfiguredDbUrl()) {
+    throw new Error(
+      _lastDbError
+        ? `Database is unreachable right now (${_lastDbError}). Changes were not saved to avoid losing your data.`
+        : "Database is unreachable right now. Changes were not saved to avoid losing your data."
+    );
+  }
+}
 
 // In-memory fallback stores when DATABASE_URL is unavailable or unreachable
 const memoryUsers = new Map<string, User>();
@@ -62,6 +112,8 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
         ALTER TABLE "projects" ALTER COLUMN "imageUrl" TYPE text;
       EXCEPTION WHEN undefined_table OR undefined_column THEN null;
       END $$;
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "imageUrls" text;
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "imageMeta" text;
 
       CREATE TABLE IF NOT EXISTS "siteSettings" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -71,6 +123,8 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
         "about" text DEFAULT '{}' NOT NULL,
         "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+      ALTER TABLE "siteSettings" ADD COLUMN IF NOT EXISTS "about" text DEFAULT '{}' NOT NULL;
+      ALTER TABLE "siteSettings" ADD COLUMN IF NOT EXISTS "updatedAt" timestamp with time zone DEFAULT now() NOT NULL;
 
       CREATE TABLE IF NOT EXISTS "submissions" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -84,6 +138,7 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
         "status" "submission_status" DEFAULT 'new' NOT NULL,
         "createdAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+      ALTER TABLE "submissions" ADD COLUMN IF NOT EXISTS "pathway" varchar(40) DEFAULT 'opportunity' NOT NULL;
     `);
   })().catch((error) => {
     schemaPromise = null;
@@ -95,13 +150,14 @@ async function ensureSchema(client: ReturnType<typeof postgres>) {
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
-  const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
+  const dbUrl = getConfiguredDbUrl();
   const retryAllowed = !_dbFailedAt || Date.now() - _dbFailedAt > DB_RETRY_COOLDOWN_MS;
   if (!_db && retryAllowed && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
       const client = postgres(dbUrl, {
         max: 3,
+        idle_timeout: 20,
         prepare: false,
         connect_timeout: 12,
         ssl: isLocal ? false : { rejectUnauthorized: false },
@@ -109,8 +165,10 @@ export async function getDb() {
       await ensureSchema(client);
       _db = drizzle(client);
       _dbFailedAt = null;
+      _lastDbError = null;
     } catch (error) {
-      console.warn("[Database] Failed to connect — using in-memory fallback:", error);
+      _lastDbError = unwrapDbError(error).message;
+      console.warn("[Database] Failed to connect:", _lastDbError);
       _dbFailedAt = Date.now();
       _db = null;
     }
@@ -192,6 +250,9 @@ export async function getUserByOpenId(openId: string) {
 export async function listProjects(status?: "draft" | "published") {
   const db = await getDb();
   if (!db) {
+    if (getConfiguredDbUrl()) {
+      return [];
+    }
     const items = status ? memoryProjects.filter((p) => p.status === status) : memoryProjects;
     return [...items].sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
   }
@@ -200,6 +261,7 @@ export async function listProjects(status?: "draft" | "published") {
     const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
     return await (status ? query.where(eq(projects.status, status)) : query);
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] listProjects failed:", error);
     return [];
   }
@@ -239,6 +301,7 @@ function unwrapDbError(error: unknown): Error {
 export async function createProject(input: InsertProject) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const now = new Date();
     const project: Project = {
       id: memoryProjectId++,
@@ -264,6 +327,7 @@ export async function createProject(input: InsertProject) {
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
     return rows[0];
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
@@ -271,6 +335,7 @@ export async function createProject(input: InsertProject) {
 export async function updateProject(id: number, input: Partial<InsertProject>) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const index = memoryProjects.findIndex((p) => p.id === id);
     if (index === -1) return undefined;
     const updated: Project = { ...memoryProjects[index], ...input, updatedAt: new Date() };
@@ -282,6 +347,7 @@ export async function updateProject(id: number, input: Partial<InsertProject>) {
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
     return rows[0];
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
@@ -289,6 +355,7 @@ export async function updateProject(id: number, input: Partial<InsertProject>) {
 export async function deleteProject(id: number) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const index = memoryProjects.findIndex((p) => p.id === id);
     if (index !== -1) memoryProjects.splice(index, 1);
     return { success: true as const };
@@ -297,6 +364,7 @@ export async function deleteProject(id: number) {
     await db.delete(projects).where(eq(projects.id, id));
     return { success: true as const };
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
@@ -320,31 +388,77 @@ function parseJson<T>(value: string, fallback: T): T {
   }
 }
 
+function normalizeStringArray(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  return value.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+}
+
+function hydrateSiteSettings(row: typeof siteSettings.$inferSelect): EditableSiteSettings {
+  const storedFaqs = parseJson<unknown>(row.faqs, defaultFaqs);
+  const storedSocials = parseJson<unknown>(row.socialLinks, defaultSocialLinks);
+  const storedContact = parseJson<Partial<ContactSettings>>(row.contact, {});
+  const storedAbout = parseJson<Partial<AboutContent>>(row.about ?? "{}", {});
+
+  return {
+    faqs: Array.isArray(storedFaqs)
+      ? storedFaqs.filter((item): item is FaqItem => Boolean(item && typeof item.question === "string" && typeof item.answer === "string"))
+      : defaultFaqs,
+    socialLinks: Array.isArray(storedSocials)
+      ? storedSocials.filter((item): item is SocialLink => Boolean(item && typeof item.platform === "string" && typeof item.url === "string"))
+      : defaultSocialLinks,
+    contact: {
+      ...defaultContactSettings,
+      ...storedContact,
+      professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails),
+    },
+    about: {
+      ...defaultAboutContent,
+      ...storedAbout,
+      coreValues: normalizeStringArray(storedAbout.coreValues, defaultAboutContent.coreValues ?? []),
+      focusAreas: normalizeStringArray(storedAbout.focusAreas, defaultAboutContent.focusAreas ?? []),
+    },
+  };
+}
+
 export async function getSiteSettings(): Promise<EditableSiteSettings> {
   const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return memorySettings ?? defaults;
+  if (!db) {
+    if (getConfiguredDbUrl()) return defaults;
+    return memorySettings ?? defaults;
+  }
   try {
     const row = (await db.select().from(siteSettings).limit(1))[0];
     if (!row) return defaults;
-    const storedContact = parseJson<Partial<ContactSettings>>(row.contact, {});
-    return {
-      faqs: parseJson(row.faqs, defaultFaqs),
-      socialLinks: [...parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson<SocialLink[]>(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
-      contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
-      about: { ...defaultAboutContent, ...parseJson<Partial<AboutContent>>(row.about, {}) },
-    };
+    return hydrateSiteSettings(row);
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] getSiteSettings failed:", error);
     return defaults;
   }
 }
 
-export async function saveSiteSettings(input: EditableSiteSettings) {
+export async function saveSiteSettings(input: EditableSiteSettings): Promise<EditableSiteSettings> {
   const db = await getDb();
   if (!db) {
-    memorySettings = input;
-    return input;
+    assertWritableOrMemory(db);
+    const normalized: EditableSiteSettings = {
+      faqs: input.faqs,
+      socialLinks: input.socialLinks,
+      contact: {
+        ...defaultContactSettings,
+        ...input.contact,
+        professionalEmails: normalizeProfessionalEmails(input.contact.professionalEmails),
+      },
+      about: {
+        ...defaultAboutContent,
+        ...input.about,
+        coreValues: normalizeStringArray(input.about.coreValues, []),
+        focusAreas: normalizeStringArray(input.about.focusAreas, []),
+      },
+    };
+    memorySettings = normalized;
+    return normalized;
   }
   try {
     const values = {
@@ -357,8 +471,11 @@ export async function saveSiteSettings(input: EditableSiteSettings) {
     const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
     if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
     else await db.insert(siteSettings).values(values);
-    return input;
+
+    const savedRow = (await db.select().from(siteSettings).limit(1))[0];
+    return savedRow ? hydrateSiteSettings(savedRow) : input;
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
@@ -366,6 +483,7 @@ export async function saveSiteSettings(input: EditableSiteSettings) {
 export async function createSubmission(input: InsertSubmission) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const submission: Submission = {
       id: memorySubmissionId++,
       type: input.type,
@@ -381,17 +499,26 @@ export async function createSubmission(input: InsertSubmission) {
     memorySubmissions.unshift(submission);
     return submission;
   }
-  const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
-  const id = result[0].id;
-  return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  try {
+    const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
+    const id = result[0].id;
+    return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  } catch (error) {
+    resetDbOnConnectionFailure(error);
+    throw unwrapDbError(error);
+  }
 }
 
 export async function listSubmissions() {
   const db = await getDb();
-  if (!db) return [...memorySubmissions];
+  if (!db) {
+    if (getConfiguredDbUrl()) return [];
+    return [...memorySubmissions];
+  }
   try {
     return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] listSubmissions failed:", error);
     return [];
   }
@@ -400,11 +527,17 @@ export async function listSubmissions() {
 export async function updateSubmissionStatus(id: number, status: "new" | "read" | "archived") {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const item = memorySubmissions.find((s) => s.id === id);
     if (!item) return undefined;
     item.status = status;
     return item;
   }
-  await db.update(submissions).set({ status }).where(eq(submissions.id, id));
-  return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  try {
+    await db.update(submissions).set({ status }).where(eq(submissions.id, id));
+    return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  } catch (error) {
+    resetDbOnConnectionFailure(error);
+    throw unwrapDbError(error);
+  }
 }

@@ -328,9 +328,42 @@ var defaultAboutContent = {
 // server/db.ts
 var _db = null;
 var _dbFailedAt = null;
-var DB_RETRY_COOLDOWN_MS = 3e4;
+var _lastDbError = null;
+var DB_RETRY_COOLDOWN_MS = 1e4;
 var schemaPromise = null;
 var projectSeedPromise = null;
+function getConfiguredDbUrl() {
+  return (ENV.databaseUrl || process.env.DATABASE_URL || "").trim();
+}
+function getStorageStatus() {
+  const configured = Boolean(getConfiguredDbUrl());
+  if (!configured) return { mode: "memory", configured: false, error: null };
+  if (_db) return { mode: "database", configured: true, error: null };
+  if (_lastDbError) return { mode: "error", configured: true, error: _lastDbError };
+  return { mode: "database", configured: true, error: null };
+}
+function isConnectionError(error) {
+  const err = error;
+  const code = String(err?.cause?.code || err?.cause?.errors?.[0]?.code || err?.code || "").toUpperCase();
+  const msg = String(err?.cause?.message || err?.cause?.errors?.[0]?.message || err?.message || "").toLowerCase();
+  return ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EHOSTUNREACH", "57P01", "57P03", "08000", "08003", "08006", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED"].includes(code) || msg.includes("connection") || msg.includes("timeout") || msg.includes("terminated") || msg.includes("econnrefused") || msg.includes("enotfound");
+}
+function resetDbOnConnectionFailure(error) {
+  if (isConnectionError(error)) {
+    const clean = unwrapDbError(error).message;
+    _lastDbError = clean;
+    _db = null;
+    _dbFailedAt = Date.now();
+    schemaPromise = null;
+  }
+}
+function assertWritableOrMemory(db) {
+  if (!db && getConfiguredDbUrl()) {
+    throw new Error(
+      _lastDbError ? `Database is unreachable right now (${_lastDbError}). Changes were not saved to avoid losing your data.` : "Database is unreachable right now. Changes were not saved to avoid losing your data."
+    );
+  }
+}
 var memoryUsers = /* @__PURE__ */ new Map();
 var memoryUserId = 1;
 var memoryProjects = previewProjects.map((p) => ({ ...p }));
@@ -379,6 +412,8 @@ async function ensureSchema(client) {
         ALTER TABLE "projects" ALTER COLUMN "imageUrl" TYPE text;
       EXCEPTION WHEN undefined_table OR undefined_column THEN null;
       END $$;
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "imageUrls" text;
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "imageMeta" text;
 
       CREATE TABLE IF NOT EXISTS "siteSettings" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -388,6 +423,8 @@ async function ensureSchema(client) {
         "about" text DEFAULT '{}' NOT NULL,
         "updatedAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+      ALTER TABLE "siteSettings" ADD COLUMN IF NOT EXISTS "about" text DEFAULT '{}' NOT NULL;
+      ALTER TABLE "siteSettings" ADD COLUMN IF NOT EXISTS "updatedAt" timestamp with time zone DEFAULT now() NOT NULL;
 
       CREATE TABLE IF NOT EXISTS "submissions" (
         "id" serial PRIMARY KEY NOT NULL,
@@ -401,6 +438,7 @@ async function ensureSchema(client) {
         "status" "submission_status" DEFAULT 'new' NOT NULL,
         "createdAt" timestamp with time zone DEFAULT now() NOT NULL
       );
+      ALTER TABLE "submissions" ADD COLUMN IF NOT EXISTS "pathway" varchar(40) DEFAULT 'opportunity' NOT NULL;
     `);
   })().catch((error) => {
     schemaPromise = null;
@@ -410,13 +448,14 @@ async function ensureSchema(client) {
   return schemaPromise;
 }
 async function getDb() {
-  const dbUrl = ENV.databaseUrl || process.env.DATABASE_URL;
+  const dbUrl = getConfiguredDbUrl();
   const retryAllowed = !_dbFailedAt || Date.now() - _dbFailedAt > DB_RETRY_COOLDOWN_MS;
   if (!_db && retryAllowed && dbUrl) {
     try {
       const isLocal = dbUrl.includes("localhost") || dbUrl.includes("127.0.0.1");
       const client = postgres(dbUrl, {
         max: 3,
+        idle_timeout: 20,
         prepare: false,
         connect_timeout: 12,
         ssl: isLocal ? false : { rejectUnauthorized: false }
@@ -424,8 +463,10 @@ async function getDb() {
       await ensureSchema(client);
       _db = drizzle(client);
       _dbFailedAt = null;
+      _lastDbError = null;
     } catch (error) {
-      console.warn("[Database] Failed to connect \u2014 using in-memory fallback:", error);
+      _lastDbError = unwrapDbError(error).message;
+      console.warn("[Database] Failed to connect:", _lastDbError);
       _dbFailedAt = Date.now();
       _db = null;
     }
@@ -500,6 +541,9 @@ async function getUserByOpenId(openId) {
 async function listProjects(status) {
   const db = await getDb();
   if (!db) {
+    if (getConfiguredDbUrl()) {
+      return [];
+    }
     const items = status ? memoryProjects.filter((p) => p.status === status) : memoryProjects;
     return [...items].sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
   }
@@ -508,6 +552,7 @@ async function listProjects(status) {
     const query = db.select().from(projects).orderBy(desc(projects.publishedAt));
     return await (status ? query.where(eq(projects.status, status)) : query);
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] listProjects failed:", error);
     return [];
   }
@@ -537,6 +582,7 @@ function unwrapDbError(error) {
 async function createProject(input) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const now = /* @__PURE__ */ new Date();
     const project = {
       id: memoryProjectId++,
@@ -562,12 +608,14 @@ async function createProject(input) {
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
     return rows[0];
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
 async function updateProject(id, input) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const index = memoryProjects.findIndex((p) => p.id === id);
     if (index === -1) return void 0;
     const updated = { ...memoryProjects[index], ...input, updatedAt: /* @__PURE__ */ new Date() };
@@ -579,12 +627,14 @@ async function updateProject(id, input) {
     const rows = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
     return rows[0];
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
 async function deleteProject(id) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const index = memoryProjects.findIndex((p) => p.id === id);
     if (index !== -1) memoryProjects.splice(index, 1);
     return { success: true };
@@ -593,6 +643,7 @@ async function deleteProject(id) {
     await db.delete(projects).where(eq(projects.id, id));
     return { success: true };
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
@@ -611,21 +662,44 @@ function parseJson(value, fallback) {
     return fallback;
   }
 }
+function normalizeStringArray(value, fallback) {
+  if (!Array.isArray(value)) return [...fallback];
+  return value.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+}
+function hydrateSiteSettings(row) {
+  const storedFaqs = parseJson(row.faqs, defaultFaqs);
+  const storedSocials = parseJson(row.socialLinks, defaultSocialLinks);
+  const storedContact = parseJson(row.contact, {});
+  const storedAbout = parseJson(row.about ?? "{}", {});
+  return {
+    faqs: Array.isArray(storedFaqs) ? storedFaqs.filter((item) => Boolean(item && typeof item.question === "string" && typeof item.answer === "string")) : defaultFaqs,
+    socialLinks: Array.isArray(storedSocials) ? storedSocials.filter((item) => Boolean(item && typeof item.platform === "string" && typeof item.url === "string")) : defaultSocialLinks,
+    contact: {
+      ...defaultContactSettings,
+      ...storedContact,
+      professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails)
+    },
+    about: {
+      ...defaultAboutContent,
+      ...storedAbout,
+      coreValues: normalizeStringArray(storedAbout.coreValues, defaultAboutContent.coreValues ?? []),
+      focusAreas: normalizeStringArray(storedAbout.focusAreas, defaultAboutContent.focusAreas ?? [])
+    }
+  };
+}
 async function getSiteSettings() {
   const defaults = { faqs: defaultFaqs, socialLinks: defaultSocialLinks, contact: defaultContactSettings, about: defaultAboutContent };
   const db = await getDb();
-  if (!db) return memorySettings ?? defaults;
+  if (!db) {
+    if (getConfiguredDbUrl()) return defaults;
+    return memorySettings ?? defaults;
+  }
   try {
     const row = (await db.select().from(siteSettings).limit(1))[0];
     if (!row) return defaults;
-    const storedContact = parseJson(row.contact, {});
-    return {
-      faqs: parseJson(row.faqs, defaultFaqs),
-      socialLinks: [...parseJson(row.socialLinks, defaultSocialLinks), ...defaultSocialLinks.filter((defaultLink) => !parseJson(row.socialLinks, defaultSocialLinks).some((link) => link.platform.toLowerCase() === defaultLink.platform.toLowerCase()))],
-      contact: { ...defaultContactSettings, ...storedContact, professionalEmails: normalizeProfessionalEmails(storedContact.professionalEmails) },
-      about: { ...defaultAboutContent, ...parseJson(row.about, {}) }
-    };
+    return hydrateSiteSettings(row);
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] getSiteSettings failed:", error);
     return defaults;
   }
@@ -633,8 +707,24 @@ async function getSiteSettings() {
 async function saveSiteSettings(input) {
   const db = await getDb();
   if (!db) {
-    memorySettings = input;
-    return input;
+    assertWritableOrMemory(db);
+    const normalized = {
+      faqs: input.faqs,
+      socialLinks: input.socialLinks,
+      contact: {
+        ...defaultContactSettings,
+        ...input.contact,
+        professionalEmails: normalizeProfessionalEmails(input.contact.professionalEmails)
+      },
+      about: {
+        ...defaultAboutContent,
+        ...input.about,
+        coreValues: normalizeStringArray(input.about.coreValues, []),
+        focusAreas: normalizeStringArray(input.about.focusAreas, [])
+      }
+    };
+    memorySettings = normalized;
+    return normalized;
   }
   try {
     const values = {
@@ -647,14 +737,17 @@ async function saveSiteSettings(input) {
     const existing = (await db.select({ id: siteSettings.id }).from(siteSettings).limit(1))[0];
     if (existing) await db.update(siteSettings).set(values).where(eq(siteSettings.id, existing.id));
     else await db.insert(siteSettings).values(values);
-    return input;
+    const savedRow = (await db.select().from(siteSettings).limit(1))[0];
+    return savedRow ? hydrateSiteSettings(savedRow) : input;
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     throw unwrapDbError(error);
   }
 }
 async function createSubmission(input) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const submission = {
       id: memorySubmissionId++,
       type: input.type,
@@ -670,16 +763,25 @@ async function createSubmission(input) {
     memorySubmissions.unshift(submission);
     return submission;
   }
-  const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
-  const id = result[0].id;
-  return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  try {
+    const result = await db.insert(submissions).values(input).returning({ id: submissions.id });
+    const id = result[0].id;
+    return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  } catch (error) {
+    resetDbOnConnectionFailure(error);
+    throw unwrapDbError(error);
+  }
 }
 async function listSubmissions() {
   const db = await getDb();
-  if (!db) return [...memorySubmissions];
+  if (!db) {
+    if (getConfiguredDbUrl()) return [];
+    return [...memorySubmissions];
+  }
   try {
     return await db.select().from(submissions).orderBy(desc(submissions.createdAt));
   } catch (error) {
+    resetDbOnConnectionFailure(error);
     console.warn("[Database] listSubmissions failed:", error);
     return [];
   }
@@ -687,13 +789,19 @@ async function listSubmissions() {
 async function updateSubmissionStatus(id, status) {
   const db = await getDb();
   if (!db) {
+    assertWritableOrMemory(db);
     const item = memorySubmissions.find((s) => s.id === id);
     if (!item) return void 0;
     item.status = status;
     return item;
   }
-  await db.update(submissions).set({ status }).where(eq(submissions.id, id));
-  return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  try {
+    await db.update(submissions).set({ status }).where(eq(submissions.id, id));
+    return (await db.select().from(submissions).where(eq(submissions.id, id)).limit(1))[0];
+  } catch (error) {
+    resetDbOnConnectionFailure(error);
+    throw unwrapDbError(error);
+  }
 }
 
 // server/_core/cookies.ts
@@ -921,7 +1029,16 @@ var optionalEmailSchema = z2.string().trim().refine(
   (value) => !value || z2.string().email().safeParse(value).success,
   { message: "Enter a valid email address or leave blank." }
 );
-var optionalUrlSchema = z2.string().trim().refine((value) => {
+var normalizeSocialUrl = (value) => {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+};
+var optionalUrlSchema = z2.string().transform(normalizeSocialUrl).refine((value) => {
   if (!value) return true;
   try {
     const parsed = new URL(value);
@@ -969,8 +1086,11 @@ var submissionInput = z2.object({
   website: z2.string().max(200).optional().or(z2.literal(""))
 });
 var settingsInput = z2.object({
-  faqs: z2.array(z2.object({ question: z2.string().trim().min(1).max(500), answer: z2.string().trim().min(1).max(6e3) })).max(50),
-  socialLinks: z2.array(z2.object({ platform: z2.string().trim().min(1).max(80), url: optionalUrlSchema })).max(20),
+  faqs: z2.array(z2.object({
+    question: z2.string().trim().min(1, "Question is required").max(500),
+    answer: z2.string().trim().min(1, "Answer is required").max(6e3)
+  })).max(50),
+  socialLinks: z2.array(z2.object({ platform: z2.string().trim().min(1, "Platform name is required").max(80), url: optionalUrlSchema })).max(20),
   contact: z2.object({
     email: optionalEmailSchema,
     professionalEmails: z2.array(z2.object({ role: z2.enum(["general", "member", "volunteer", "partner", "opportunity"]), email: optionalEmailSchema })).max(5),
@@ -981,19 +1101,19 @@ var settingsInput = z2.object({
     safeguardingPhone: z2.string().trim().max(160)
   }),
   about: z2.object({
-    intro: z2.string().trim().min(1).max(5e3),
-    purposeTitle: z2.string().trim().min(1).max(500),
-    purposeLead: z2.string().trim().min(1).max(3e3),
-    purposeBody: z2.string().trim().min(1).max(1e4),
-    vision: z2.string().trim().min(1).max(3e3),
-    mission: z2.string().trim().min(1).max(5e3),
-    valuesTitle: z2.string().trim().min(1).max(1e3),
-    beliefsTitle: z2.string().trim().min(1).max(1e3),
+    intro: z2.string().trim().max(5e3),
+    purposeTitle: z2.string().trim().max(500),
+    purposeLead: z2.string().trim().max(3e3),
+    purposeBody: z2.string().trim().max(1e4),
+    vision: z2.string().trim().max(3e3),
+    mission: z2.string().trim().max(5e3),
+    valuesTitle: z2.string().trim().max(1e3),
+    beliefsTitle: z2.string().trim().max(1e3),
     teamIntroImageUrl: imageRefSchema.default(""),
     teamIntroTitle: z2.string().trim().max(300).default("A network in motion"),
     teamIntroCaption: z2.string().trim().max(300).default("Connect. Empower. Transform."),
-    coreValues: z2.array(z2.string().trim().min(1).max(160)).max(30).default([]),
-    focusAreas: z2.array(z2.string().trim().min(1).max(300)).max(30).default([])
+    coreValues: z2.array(z2.string().trim().min(1).max(500)).max(30).default([]),
+    focusAreas: z2.array(z2.string().trim().min(1).max(500)).max(30).default([])
   })
 });
 var pinAdminProcedure = publicProcedure.use(({ ctx, next }) => {
@@ -1041,13 +1161,21 @@ var appRouter = router({
     })
   }),
   admin: router({
-    status: publicProcedure.query(({ ctx }) => ({
-      authenticated: isAdminSession(ctx.req),
-      pinConfigured: hasConfiguredAdminPin(),
-      previewMode: false,
-      production: ENV.isProduction,
-      configurationError: null
-    })),
+    status: publicProcedure.query(async ({ ctx }) => {
+      const authenticated = isAdminSession(ctx.req);
+      if (authenticated) {
+        await getDb();
+      }
+      const storage = getStorageStatus();
+      return {
+        authenticated,
+        pinConfigured: hasConfiguredAdminPin(),
+        previewMode: storage.mode === "memory",
+        storage,
+        production: ENV.isProduction,
+        configurationError: null
+      };
+    }),
     login: publicProcedure.input(z2.object({ pin: z2.string().min(1).max(64) })).mutation(({ ctx, input }) => {
       return establishAdminSession(ctx.req, ctx.res, input.pin);
     }),
@@ -1128,7 +1256,14 @@ var appRouter = router({
         url: `data:${input.contentType};base64,${input.data}`
       };
     }),
-    deleteProject: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive() })).mutation(async ({ input }) => deleteProject(input.id)),
+    deleteProject: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive() })).mutation(async ({ input }) => {
+      try {
+        return await deleteProject(input.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not delete project";
+        throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
+    }),
     settings: pinAdminProcedure.query(async () => getSiteSettings()),
     updateSettings: pinAdminProcedure.input(settingsInput).mutation(async ({ input }) => {
       try {
@@ -1139,7 +1274,14 @@ var appRouter = router({
       }
     }),
     submissions: pinAdminProcedure.query(async () => listSubmissions()),
-    updateSubmissionStatus: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive(), status: z2.enum(["new", "read", "archived"]) })).mutation(async ({ input }) => updateSubmissionStatus(input.id, input.status))
+    updateSubmissionStatus: pinAdminProcedure.input(z2.object({ id: z2.number().int().positive(), status: z2.enum(["new", "read", "archived"]) })).mutation(async ({ input }) => {
+      try {
+        return await updateSubmissionStatus(input.id, input.status);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not update message status";
+        throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR", message: msg });
+      }
+    })
   })
 });
 
@@ -1428,16 +1570,26 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
+app.get(["/api/health", "/health"], (_req, res) => {
+  res.status(200).json({ ok: true });
+});
 app.use((req, _res, next) => {
-  const matched = req.headers["x-matched-path"] || req.originalUrl || "";
+  const rawOriginal = req.originalUrl || req.url || "";
+  const queryIndex = rawOriginal.indexOf("?");
+  const queryString = queryIndex >= 0 ? rawOriginal.slice(queryIndex) : "";
+  const matched = req.headers["x-matched-path"] || rawOriginal;
+  let nextPath = null;
   if (matched.includes("/api/trpc/")) {
-    req.url = matched.slice(matched.indexOf("/api/trpc/") + "/api/trpc".length);
+    nextPath = matched.slice(matched.indexOf("/api/trpc/") + "/api/trpc".length);
   } else if (matched.includes("/trpc/")) {
-    req.url = matched.slice(matched.indexOf("/trpc/") + "/trpc".length);
+    nextPath = matched.slice(matched.indexOf("/trpc/") + "/trpc".length);
   } else if (req.url.startsWith("/api/trpc/")) {
-    req.url = req.url.slice("/api/trpc".length);
+    nextPath = req.url.slice("/api/trpc".length);
   } else if (req.url.startsWith("/trpc/")) {
-    req.url = req.url.slice("/trpc".length);
+    nextPath = req.url.slice("/trpc".length);
+  }
+  if (nextPath !== null) {
+    req.url = nextPath.includes("?") ? nextPath : `${nextPath}${queryString}`;
   }
   next();
 });
